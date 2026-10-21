@@ -8,6 +8,11 @@ import {
   PieChart, BookOpen, Scale, Archive, Gift,
 } from 'lucide-react';
 import { supabase, type FinanceTransaction, type Branch } from '../lib/supabase';
+import {
+  RANGE_PRESETS, GROUP_BY_OPTIONS, UNIT_LABEL, MAX_DAILY_BUCKETS,
+  aggregate, totalsOf, resolveRange, earliestDate, ymd, parseYmd,
+  type GroupBy, type RangePreset, type AggInput,
+} from '../lib/financePeriods';
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -19,20 +24,8 @@ function fmtDate(d: string) {
   return new Date(d).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
 }
 
-function todayStr() {
-  const now = new Date();
-  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
-}
-
-function monthsAgoStr(months: number) {
-  const d = new Date();
-  d.setMonth(d.getMonth() - months);
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-01`;
-}
-
-function monthLabel(dateStr: string) {
-  const [y, m] = dateStr.split('-');
-  return new Date(Number(y), Number(m) - 1, 1).toLocaleDateString('en-US', { month: 'short', year: '2-digit' });
+function fmtDay(ymdStr: string) {
+  return parseYmd(ymdStr).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
 }
 
 // ─── Types ────────────────────────────────────────────────────────────────────
@@ -50,17 +43,6 @@ interface OrderRow {
   payments: { id: string; amount: number; method: string; paid_at: string }[];
   paid_total: number;
   outstanding: number;
-}
-
-interface MonthlyAgg {
-  month: string;
-  income: number;
-  expense: number;
-  net: number;
-  collected: number;
-  billed: number;
-  bookings: number;
-  newClients: number;
 }
 
 // ─── Export utility ─────────────────────────────────────────────────────────────
@@ -93,8 +75,11 @@ function MiniBarChart({ data, color = 'bg-teal-500', height = 160 }: {
   height?: number;
 }) {
   const max = Math.max(...data.map(d => d.value), 1);
+  // With many bars (daily view) show only every nth label so they don't collide.
+  const stride = Math.max(1, Math.ceil(data.length / 10));
+  const dense = data.length > 12;
   return (
-    <div className="flex items-end gap-2" style={{ height }}>
+    <div className={`flex items-end ${dense ? 'gap-0.5' : 'gap-2'}`} style={{ height }}>
       {data.map((d, i) => (
         <div key={i} className="flex-1 flex flex-col items-center gap-1 min-w-0">
           <div className="w-full flex items-end justify-center flex-1">
@@ -104,7 +89,9 @@ function MiniBarChart({ data, color = 'bg-teal-500', height = 160 }: {
               title={`${d.label}: ${fmtCurrency(d.value)}`}
             />
           </div>
-          <span className="text-[10px] text-slate-400 font-semibold truncate w-full text-center">{d.label}</span>
+          <span className="text-[10px] text-slate-400 font-semibold w-full text-center whitespace-nowrap overflow-visible">
+            {i % stride === 0 ? d.label : ''}
+          </span>
         </div>
       ))}
     </div>
@@ -147,9 +134,12 @@ function LineChart({ data, color = '#0d9488', height = 180 }: {
         ))}
       </svg>
       <div className="flex justify-between mt-1">
-        {data.map((d, i) => (
-          <span key={i} className="text-[10px] text-slate-400 font-semibold">{d.label}</span>
-        ))}
+        {data
+          .map((d, i) => ({ d, i }))
+          .filter(({ i }) => i % Math.max(1, Math.ceil(data.length / 8)) === 0 || i === data.length - 1)
+          .map(({ d, i }) => (
+            <span key={i} className="text-[10px] text-slate-400 font-semibold">{d.label}</span>
+          ))}
       </div>
     </div>
   );
@@ -212,6 +202,85 @@ function SectionCard({ title, icon: Icon, children, action }: {
   );
 }
 
+// ─── Period filter bar ─────────────────────────────────────────────────────────
+
+function PeriodFilterBar({
+  preset, groupBy, customFrom, customTo, rangeText, groupLabel, error, truncated,
+  onPreset, onGroupBy, onCustomFrom, onCustomTo,
+}: {
+  preset: RangePreset;
+  groupBy: GroupBy;
+  customFrom: string;
+  customTo: string;
+  rangeText: string;
+  groupLabel: string;
+  error: string | null;
+  truncated: boolean;
+  onPreset: (p: RangePreset) => void;
+  onGroupBy: (g: GroupBy) => void;
+  onCustomFrom: (v: string) => void;
+  onCustomTo: (v: string) => void;
+}) {
+  const labelCls = 'block text-xs font-bold text-slate-400 uppercase tracking-wide mb-1.5';
+  const inputCls = 'px-3 py-2 border border-slate-200 rounded-xl text-sm bg-white text-slate-700 focus:outline-none focus:ring-2 focus:ring-teal-400 focus:border-transparent';
+  return (
+    <div className="bg-white rounded-2xl border border-slate-100 shadow-sm p-4 space-y-3">
+      <div className="flex flex-col md:flex-row md:items-end gap-3 flex-wrap">
+        <div>
+          <label className={labelCls}>Period</label>
+          <select value={preset} onChange={e => onPreset(e.target.value as RangePreset)} className={`${inputCls} min-w-[11rem]`}>
+            {RANGE_PRESETS.map(p => <option key={p.key} value={p.key}>{p.label}</option>)}
+          </select>
+        </div>
+
+        {preset === 'custom' && (
+          <>
+            <div>
+              <label className={labelCls}>From</label>
+              <input type="date" value={customFrom} onChange={e => onCustomFrom(e.target.value)} className={inputCls} />
+            </div>
+            <div>
+              <label className={labelCls}>To</label>
+              <input type="date" value={customTo} onChange={e => onCustomTo(e.target.value)} className={inputCls} />
+            </div>
+          </>
+        )}
+
+        <div>
+          <label className={labelCls}>Group by</label>
+          <div className="inline-flex rounded-xl border border-slate-200 overflow-hidden">
+            {GROUP_BY_OPTIONS.map(g => (
+              <button
+                key={g.key}
+                type="button"
+                onClick={() => onGroupBy(g.key)}
+                className={`px-3.5 py-2 text-sm font-semibold transition-colors ${
+                  groupBy === g.key ? 'bg-teal-600 text-white' : 'bg-white text-slate-500 hover:bg-slate-50'
+                }`}
+              >
+                {g.label}
+              </button>
+            ))}
+          </div>
+        </div>
+      </div>
+
+      {error ? (
+        <p className="text-xs font-semibold text-red-600">{error}</p>
+      ) : (
+        <p className="text-xs text-slate-500">
+          Showing <span className="font-semibold text-slate-700">{rangeText}</span> · {groupLabel}
+          {truncated && (
+            <span className="text-amber-600 font-semibold">
+              {' '}· Daily view shows the most recent {MAX_DAILY_BUCKETS} days. Narrow the range to see earlier days.
+            </span>
+          )}
+        </p>
+      )}
+    </div>
+  );
+}
+
 // ─── Main Component ────────────────────────────────────────────────────────────
 
 export default function ExecutiveFinanceCenter({ canManage, userEmail }: {
@@ -225,15 +294,21 @@ export default function ExecutiveFinanceCenter({ canManage, userEmail }: {
   const [transactions, setTransactions] = useState<FinanceTransaction[]>([]);
   const [orders, setOrders] = useState<OrderRow[]>([]);
   const [branches, setBranches] = useState<Branch[]>([]);
-  const [monthlyAgg, setMonthlyAgg] = useState<MonthlyAgg[]>([]);
+  const [appointments, setAppointments] = useState<{ id: string; scheduled_date: string; status: string }[]>([]);
+  const [newClients, setNewClients] = useState<{ id: string; created_at: string }[]>([]);
   const [suppliers, setSuppliers] = useState<{ id: string; name: string; status: string }[]>([]);
+
+  // Reporting period for the trend/summary views. Defaults match the old fixed
+  // "last 6 months, monthly" behaviour.
+  const [preset, setPreset] = useState<RangePreset>('last6m');
+  const [groupBy, setGroupBy] = useState<GroupBy>('month');
+  const [customFrom, setCustomFrom] = useState('');
+  const [customTo, setCustomTo] = useState('');
 
   const load = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
-      const sixMonthsAgo = monthsAgoStr(5);
-
       const [
         txRes, orderRes, branchRes, supplierRes,
         apptRes, clientRes,
@@ -246,8 +321,8 @@ export default function ExecutiveFinanceCenter({ canManage, userEmail }: {
         `).order('created_at', { ascending: false }),
         supabase.from('branches').select('id, name, is_active, created_at').eq('is_active', true).order('name'),
         supabase.from('inventory_suppliers').select('id, name, status'),
-        supabase.from('appointments').select('id, scheduled_date, status').gte('scheduled_date', sixMonthsAgo),
-        supabase.from('clients').select('id, created_at').gte('created_at', sixMonthsAgo),
+        supabase.from('appointments').select('id, scheduled_date, status'),
+        supabase.from('clients').select('id, created_at'),
       ]);
 
       const txs = (txRes.data ?? []) as FinanceTransaction[];
@@ -268,41 +343,8 @@ export default function ExecutiveFinanceCenter({ canManage, userEmail }: {
       });
       setOrders(builtOrders);
 
-      // Build monthly aggregation for last 6 months
-      const appts = (apptRes.data ?? []) as { id: string; scheduled_date: string; status: string }[];
-      const clients = (clientRes.data ?? []) as { id: string; created_at: string }[];
-
-      const months: MonthlyAgg[] = [];
-      for (let i = 5; i >= 0; i--) {
-        const d = new Date();
-        d.setMonth(d.getMonth() - i);
-        const ym = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
-        const monthStart = `${ym}-01`;
-        const nextMonth = new Date(d.getFullYear(), d.getMonth() + 1, 1);
-        const monthEnd = nextMonth.toISOString().split('T')[0];
-
-        const monthTxs = txs.filter(t => t.date >= monthStart && t.date < monthEnd);
-        const monthOrders = builtOrders.filter(o => o.created_at >= monthStart && o.created_at < monthEnd);
-        const monthAppts = appts.filter(a => a.scheduled_date >= monthStart && a.scheduled_date < monthEnd);
-        const monthClients = clients.filter(c => c.created_at >= monthStart && c.created_at < monthEnd);
-
-        const income = monthTxs.filter(t => t.type === 'income').reduce((s, t) => s + Number(t.amount), 0);
-        const expense = monthTxs.filter(t => t.type === 'expense').reduce((s, t) => s + Number(t.amount), 0);
-        const collected = monthOrders.flatMap(o => o.payments).filter(p => p.paid_at >= monthStart && p.paid_at < monthEnd).reduce((s, p) => s + Number(p.amount), 0);
-        const billed = monthOrders.reduce((s, o) => s + Number(o.total_amount), 0);
-
-        months.push({
-          month: ym,
-          income,
-          expense,
-          net: income - expense,
-          collected,
-          billed,
-          bookings: monthAppts.length,
-          newClients: monthClients.length,
-        });
-      }
-      setMonthlyAgg(months);
+      setAppointments((apptRes.data ?? []) as { id: string; scheduled_date: string; status: string }[]);
+      setNewClients((clientRes.data ?? []) as { id: string; created_at: string }[]);
     } catch {
       setError('Failed to load financial data. Please try again.');
     }
@@ -310,6 +352,66 @@ export default function ExecutiveFinanceCenter({ canManage, userEmail }: {
   }, []);
 
   useEffect(() => { load(); }, [load]);
+
+  // ─── Reporting period ──────────────────────────────────────────────────────
+
+  const aggInput = useMemo<AggInput>(
+    () => ({ transactions, orders, appointments, clients: newClients }),
+    [transactions, orders, appointments, newClients],
+  );
+  const earliest = useMemo(() => earliestDate(aggInput), [aggInput]);
+  const range = useMemo(
+    () => resolveRange(preset, new Date(), customFrom, customTo, earliest),
+    [preset, customFrom, customTo, earliest],
+  );
+  const period = useMemo(
+    () => (range.error
+      ? { rows: [], truncated: false, effectiveStart: range.start }
+      : aggregate(aggInput, range.start, range.end, groupBy)),
+    [aggInput, range, groupBy],
+  );
+  const periodRows = period.rows;
+  const periodTotals = useMemo(() => totalsOf(periodRows), [periodRows]);
+  const unit = UNIT_LABEL[groupBy];
+  const groupLabel = GROUP_BY_OPTIONS.find(g => g.key === groupBy)?.label ?? '';
+  const rangeText = range.error ? '' : `${fmtDay(period.effectiveStart)} to ${fmtDay(range.end)}`;
+
+  function defaultGroupFor(p: RangePreset): GroupBy | null {
+    switch (p) {
+      case 'last7': case 'last30': case 'thisMonth': case 'lastMonth': return 'day';
+      case 'last3m': case 'last6m': case 'last12m': case 'thisYear': case 'lastYear': case 'all': return 'month';
+      default: return null;
+    }
+  }
+
+  function handlePresetChange(p: RangePreset) {
+    setPreset(p);
+    if (p === 'custom') {
+      const now = new Date();
+      if (!customFrom) setCustomFrom(ymd(new Date(now.getFullYear(), now.getMonth(), 1)));
+      if (!customTo) setCustomTo(ymd(now));
+      return;
+    }
+    const g = defaultGroupFor(p);
+    if (g) setGroupBy(g);
+  }
+
+  const periodFilterBar = (
+    <PeriodFilterBar
+      preset={preset}
+      groupBy={groupBy}
+      customFrom={customFrom}
+      customTo={customTo}
+      rangeText={rangeText}
+      groupLabel={groupLabel}
+      error={range.error}
+      truncated={period.truncated}
+      onPreset={handlePresetChange}
+      onGroupBy={setGroupBy}
+      onCustomFrom={setCustomFrom}
+      onCustomTo={setCustomTo}
+    />
+  );
 
   // ─── Derived metrics ───────────────────────────────────────────────────────
 
@@ -323,9 +425,11 @@ export default function ExecutiveFinanceCenter({ canManage, userEmail }: {
     const totalBilled = orders.filter(o => o.status !== 'void').reduce((s, o) => s + Number(o.total_amount), 0);
     const refunds = orders.filter(o => o.status === 'void').reduce((s, o) => s + Number(o.total_amount), 0);
 
-    // Revenue growth: compare last month vs previous month
-    const lastMonth = monthlyAgg[monthlyAgg.length - 1];
-    const prevMonth = monthlyAgg[monthlyAgg.length - 2];
+    // Revenue growth: this month vs previous month. Independent of the selected
+    // reporting period so the KPI means the same thing whatever range is shown.
+    const now = new Date();
+    const prevStart = ymd(new Date(now.getFullYear(), now.getMonth() - 1, 1));
+    const [prevMonth, lastMonth] = aggregate(aggInput, prevStart, ymd(now), 'month').rows;
     const revenueGrowth = lastMonth && prevMonth
       ? prevMonth.income > 0
         ? ((lastMonth.income - prevMonth.income) / prevMonth.income) * 100
@@ -344,7 +448,7 @@ export default function ExecutiveFinanceCenter({ canManage, userEmail }: {
       totalBilled,
       sponsoredValue,
     };
-  }, [transactions, orders, monthlyAgg]);
+  }, [transactions, orders, aggInput]);
 
   // ─── AR data ───────────────────────────────────────────────────────────────
 
@@ -434,18 +538,29 @@ export default function ExecutiveFinanceCenter({ canManage, userEmail }: {
     exportToExcel(rows, 'accounts_receivable.xlsx', 'AR');
   }
 
-  function handleExportMonthly() {
-    const rows = monthlyAgg.map(m => ({
-      Month: monthLabel(m.month),
-      Income: m.income,
-      Expense: m.expense,
-      Net: m.net,
-      Collected: m.collected,
-      Billed: m.billed,
-      Bookings: m.bookings,
-      'New Clients': m.newClients,
+  function handleExportPeriod() {
+    if (range.error || periodRows.length === 0) return;
+    const rows: Record<string, unknown>[] = periodRows.map(r => ({
+      [unit]: r.tableLabel,
+      Income: r.income,
+      Expense: r.expense,
+      Net: r.net,
+      Collected: r.collected,
+      Billed: r.billed,
+      Bookings: r.bookings,
+      'New Clients': r.newClients,
     }));
-    exportToExcel(rows, 'monthly_summary.xlsx', 'Monthly');
+    rows.push({
+      [unit]: 'TOTAL',
+      Income: periodTotals.income,
+      Expense: periodTotals.expense,
+      Net: periodTotals.net,
+      Collected: periodTotals.collected,
+      Billed: periodTotals.billed,
+      Bookings: periodTotals.bookings,
+      'New Clients': periodTotals.newClients,
+    });
+    exportToExcel(rows, `${groupLabel.toLowerCase()}_summary_${period.effectiveStart}_to_${range.end}.xlsx`, groupLabel);
   }
 
   function handleExportIncomeStatement() {
@@ -551,56 +666,74 @@ export default function ExecutiveFinanceCenter({ canManage, userEmail }: {
             />
           </div>
 
-          <SectionCard title="Monthly Trend (Last 6 Months)" icon={BarChart3}>
+          {periodFilterBar}
+
+          <SectionCard title={`${groupLabel} Trend`} icon={BarChart3}>
             <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
               <div>
                 <p className="text-xs font-bold text-slate-400 uppercase tracking-wide mb-3">Income Trend</p>
-                <LineChart data={monthlyAgg.map(m => ({ label: monthLabel(m.month), value: m.income }))} color="#0d9488" />
+                <LineChart data={periodRows.map(r => ({ label: r.label, value: r.income }))} color="#0d9488" />
               </div>
               <div>
                 <p className="text-xs font-bold text-slate-400 uppercase tracking-wide mb-3">Expense Trend</p>
-                <LineChart data={monthlyAgg.map(m => ({ label: monthLabel(m.month), value: m.expense }))} color="#ef4444" />
+                <LineChart data={periodRows.map(r => ({ label: r.label, value: r.expense }))} color="#ef4444" />
               </div>
               <div>
                 <p className="text-xs font-bold text-slate-400 uppercase tracking-wide mb-3">Net Profit Trend</p>
-                <LineChart data={monthlyAgg.map(m => ({ label: monthLabel(m.month), value: m.net }))} color="#6366f1" />
+                <LineChart data={periodRows.map(r => ({ label: r.label, value: r.net }))} color="#6366f1" />
               </div>
             </div>
           </SectionCard>
 
-          <SectionCard title="Monthly Summary Table" icon={Calendar}
-            action={<button onClick={handleExportMonthly} className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-teal-700 border border-teal-200 bg-teal-50 rounded-lg hover:bg-teal-100 transition-colors"><Download className="w-3.5 h-3.5" /> Excel</button>}
+          <SectionCard title={`${groupLabel} Summary Table`} icon={Calendar}
+            action={<button onClick={handleExportPeriod} disabled={periodRows.length === 0} className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-teal-700 border border-teal-200 bg-teal-50 rounded-lg hover:bg-teal-100 transition-colors disabled:opacity-40"><Download className="w-3.5 h-3.5" /> Excel</button>}
           >
-            <div className="overflow-x-auto">
-              <table className="w-full text-sm">
-                <thead>
-                  <tr className="text-left text-xs text-slate-400 uppercase tracking-wide border-b border-slate-100">
-                    <th className="font-semibold px-3 py-2">Month</th>
-                    <th className="font-semibold px-3 py-2 text-right">Income</th>
-                    <th className="font-semibold px-3 py-2 text-right">Expense</th>
-                    <th className="font-semibold px-3 py-2 text-right">Net</th>
-                    <th className="font-semibold px-3 py-2 text-right">Collected</th>
-                    <th className="font-semibold px-3 py-2 text-right">Billed</th>
-                    <th className="font-semibold px-3 py-2 text-right">Bookings</th>
-                    <th className="font-semibold px-3 py-2 text-right">New Clients</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {monthlyAgg.map(m => (
-                    <tr key={m.month} className="border-t border-slate-50 hover:bg-slate-50/60">
-                      <td className="px-3 py-2.5 font-semibold text-slate-700">{monthLabel(m.month)}</td>
-                      <td className="px-3 py-2.5 text-right text-emerald-600 font-semibold">{fmtCurrency(m.income)}</td>
-                      <td className="px-3 py-2.5 text-right text-red-500 font-semibold">{fmtCurrency(m.expense)}</td>
-                      <td className={`px-3 py-2.5 text-right font-bold ${m.net >= 0 ? 'text-teal-700' : 'text-red-600'}`}>{fmtCurrency(m.net)}</td>
-                      <td className="px-3 py-2.5 text-right text-emerald-600 font-semibold">{fmtCurrency(m.collected)}</td>
-                      <td className="px-3 py-2.5 text-right text-slate-600 font-semibold">{fmtCurrency(m.billed)}</td>
-                      <td className="px-3 py-2.5 text-right text-slate-600">{m.bookings}</td>
-                      <td className="px-3 py-2.5 text-right text-slate-600">{m.newClients}</td>
+            {periodRows.length === 0 ? (
+              <p className="py-6 text-center text-sm text-slate-400">Choose a valid period to see data.</p>
+            ) : (
+              <div className="overflow-auto max-h-[28rem]">
+                <table className="w-full text-sm">
+                  <thead>
+                    <tr className="text-left text-xs text-slate-400 uppercase tracking-wide border-b border-slate-100">
+                      <th className="font-semibold px-3 py-2 sticky top-0 bg-white">{unit}</th>
+                      <th className="font-semibold px-3 py-2 text-right sticky top-0 bg-white">Income</th>
+                      <th className="font-semibold px-3 py-2 text-right sticky top-0 bg-white">Expense</th>
+                      <th className="font-semibold px-3 py-2 text-right sticky top-0 bg-white">Net</th>
+                      <th className="font-semibold px-3 py-2 text-right sticky top-0 bg-white">Collected</th>
+                      <th className="font-semibold px-3 py-2 text-right sticky top-0 bg-white">Billed</th>
+                      <th className="font-semibold px-3 py-2 text-right sticky top-0 bg-white">Bookings</th>
+                      <th className="font-semibold px-3 py-2 text-right sticky top-0 bg-white">New Clients</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+                  </thead>
+                  <tbody>
+                    {periodRows.map(r => (
+                      <tr key={r.key} className="border-t border-slate-50 hover:bg-slate-50/60">
+                        <td className="px-3 py-2.5 font-semibold text-slate-700 whitespace-nowrap">{r.tableLabel}</td>
+                        <td className="px-3 py-2.5 text-right text-emerald-600 font-semibold">{fmtCurrency(r.income)}</td>
+                        <td className="px-3 py-2.5 text-right text-red-500 font-semibold">{fmtCurrency(r.expense)}</td>
+                        <td className={`px-3 py-2.5 text-right font-bold ${r.net >= 0 ? 'text-teal-700' : 'text-red-600'}`}>{fmtCurrency(r.net)}</td>
+                        <td className="px-3 py-2.5 text-right text-emerald-600 font-semibold">{fmtCurrency(r.collected)}</td>
+                        <td className="px-3 py-2.5 text-right text-slate-600 font-semibold">{fmtCurrency(r.billed)}</td>
+                        <td className="px-3 py-2.5 text-right text-slate-600">{r.bookings}</td>
+                        <td className="px-3 py-2.5 text-right text-slate-600">{r.newClients}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                  <tfoot>
+                    <tr className="border-t-2 border-slate-200 bg-slate-50">
+                      <td className="px-3 py-3 font-extrabold text-slate-800">Total</td>
+                      <td className="px-3 py-3 text-right text-emerald-700 font-extrabold">{fmtCurrency(periodTotals.income)}</td>
+                      <td className="px-3 py-3 text-right text-red-600 font-extrabold">{fmtCurrency(periodTotals.expense)}</td>
+                      <td className={`px-3 py-3 text-right font-extrabold ${periodTotals.net >= 0 ? 'text-teal-700' : 'text-red-600'}`}>{fmtCurrency(periodTotals.net)}</td>
+                      <td className="px-3 py-3 text-right text-emerald-700 font-extrabold">{fmtCurrency(periodTotals.collected)}</td>
+                      <td className="px-3 py-3 text-right text-slate-700 font-extrabold">{fmtCurrency(periodTotals.billed)}</td>
+                      <td className="px-3 py-3 text-right text-slate-700 font-extrabold">{periodTotals.bookings}</td>
+                      <td className="px-3 py-3 text-right text-slate-700 font-extrabold">{periodTotals.newClients}</td>
+                    </tr>
+                  </tfoot>
+                </table>
+              </div>
+            )}
           </SectionCard>
         </div>
       )}
@@ -864,21 +997,23 @@ export default function ExecutiveFinanceCenter({ canManage, userEmail }: {
       {/* ─── Module: Business Analytics ─────────────────────────────────────── */}
       {activeModule === 'analytics' && (
         <div className="space-y-5">
+          {periodFilterBar}
+
           <SectionCard title="Revenue vs Expense Trend" icon={BarChart3}>
             <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
               <div>
                 <p className="text-xs font-bold text-slate-400 uppercase tracking-wide mb-3">Revenue Trend</p>
-                <LineChart data={monthlyAgg.map(m => ({ label: monthLabel(m.month), value: m.income }))} color="#0d9488" />
+                <LineChart data={periodRows.map(r => ({ label: r.label, value: r.income }))} color="#0d9488" />
               </div>
               <div>
                 <p className="text-xs font-bold text-slate-400 uppercase tracking-wide mb-3">Expense Trend</p>
-                <LineChart data={monthlyAgg.map(m => ({ label: monthLabel(m.month), value: m.expense }))} color="#ef4444" />
+                <LineChart data={periodRows.map(r => ({ label: r.label, value: r.expense }))} color="#ef4444" />
               </div>
             </div>
           </SectionCard>
 
           <SectionCard title="Profit Trend" icon={TrendingUp}>
-            <LineChart data={monthlyAgg.map(m => ({ label: monthLabel(m.month), value: m.net }))} color="#6366f1" height={200} />
+            <LineChart data={periodRows.map(r => ({ label: r.label, value: r.net }))} color="#6366f1" height={200} />
           </SectionCard>
 
           <SectionCard title="Top-Performing Services (by Collected Revenue)" icon={Package}>
@@ -914,12 +1049,12 @@ export default function ExecutiveFinanceCenter({ canManage, userEmail }: {
           <SectionCard title="Client & Booking Growth" icon={Users}>
             <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
               <div>
-                <p className="text-xs font-bold text-slate-400 uppercase tracking-wide mb-3">New Clients per Month</p>
-                <MiniBarChart data={monthlyAgg.map(m => ({ label: monthLabel(m.month), value: m.newClients }))} color="bg-blue-400" />
+                <p className="text-xs font-bold text-slate-400 uppercase tracking-wide mb-3">New Clients per {unit}</p>
+                <MiniBarChart data={periodRows.map(r => ({ label: r.label, value: r.newClients }))} color="bg-blue-400" />
               </div>
               <div>
-                <p className="text-xs font-bold text-slate-400 uppercase tracking-wide mb-3">Bookings per Month</p>
-                <MiniBarChart data={monthlyAgg.map(m => ({ label: monthLabel(m.month), value: m.bookings }))} color="bg-violet-400" />
+                <p className="text-xs font-bold text-slate-400 uppercase tracking-wide mb-3">Bookings per {unit}</p>
+                <MiniBarChart data={periodRows.map(r => ({ label: r.label, value: r.bookings }))} color="bg-violet-400" />
               </div>
             </div>
           </SectionCard>
@@ -927,12 +1062,12 @@ export default function ExecutiveFinanceCenter({ canManage, userEmail }: {
           <SectionCard title="Payment Collection Trend" icon={CreditCard}>
             <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
               <div>
-                <p className="text-xs font-bold text-slate-400 uppercase tracking-wide mb-3">Collected per Month</p>
-                <MiniBarChart data={monthlyAgg.map(m => ({ label: monthLabel(m.month), value: m.collected }))} color="bg-emerald-400" />
+                <p className="text-xs font-bold text-slate-400 uppercase tracking-wide mb-3">Collected per {unit}</p>
+                <MiniBarChart data={periodRows.map(r => ({ label: r.label, value: r.collected }))} color="bg-emerald-400" />
               </div>
               <div>
-                <p className="text-xs font-bold text-slate-400 uppercase tracking-wide mb-3">Billed per Month</p>
-                <MiniBarChart data={monthlyAgg.map(m => ({ label: monthLabel(m.month), value: m.billed }))} color="bg-amber-400" />
+                <p className="text-xs font-bold text-slate-400 uppercase tracking-wide mb-3">Billed per {unit}</p>
+                <MiniBarChart data={periodRows.map(r => ({ label: r.label, value: r.billed }))} color="bg-amber-400" />
               </div>
             </div>
           </SectionCard>
@@ -947,12 +1082,14 @@ export default function ExecutiveFinanceCenter({ canManage, userEmail }: {
       {/* ─── Module: Export & Reports ───────────────────────────────────────── */}
       {activeModule === 'export' && (
         <div className="space-y-5">
+          {periodFilterBar}
+
           <SectionCard title="Export Financial Data" icon={Download}>
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
               <ExportButton label="All Finance Transactions" desc="Complete income & expense ledger" onClick={handleExportTransactions} icon={Receipt} />
               <ExportButton label="Income Statement (P&L)" desc="Revenue and expenses by category" onClick={handleExportIncomeStatement} icon={FileText} />
               <ExportButton label="Accounts Receivable" desc="Client balances and outstanding" onClick={handleExportAR} icon={CreditCard} />
-              <ExportButton label="Monthly Summary" desc="6-month income, expense, net, bookings" onClick={handleExportMonthly} icon={BarChart3} />
+              <ExportButton label="Period Summary" desc="Income, expense, net, bookings for the period selected above" onClick={handleExportPeriod} icon={BarChart3} />
               <ExportButton label="BIR-Ready Sales Report" desc="All sales transactions" onClick={() => {
                 const rows = orders.filter(o => o.status !== 'void').map(o => ({
                   Date: fmtDate(o.created_at), Client: o.clients?.full_name ?? '—',
