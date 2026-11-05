@@ -11,6 +11,7 @@ import {
 } from '../lib/supabase';
 import { openStorageObject } from '../lib/storageUrls';
 import { manilaToday, paidAtForDate, collectionReceivedDate, fmtReceivedDate } from '../lib/paymentDates';
+import { sessionLabel } from '../lib/packages';
 import { useHasPermission } from '../lib/usePermission';
 
 interface AdminRemittanceReviewProps {
@@ -23,6 +24,7 @@ interface CollectionRow extends NurseCollection {
   clients?: { full_name: string } | null;
   appointments?: { scheduled_date: string; scheduled_time: string; service: string | null } | null;
   branches?: { name: string } | null;
+  client_packages?: { name: string; total_sessions: number; order_id: string | null; status: 'active' | 'void' } | null;
 }
 
 export default function AdminRemittanceReview({ userEmail, userRole, userUserId }: AdminRemittanceReviewProps) {
@@ -43,7 +45,7 @@ export default function AdminRemittanceReview({ userEmail, userRole, userUserId 
     setLoading(true);
     let q = supabase
       .from('nurse_collections')
-      .select(`*, clients(full_name), appointments(scheduled_date, scheduled_time, service), branches(name)`)
+      .select(`*, clients(full_name), appointments(scheduled_date, scheduled_time, service), branches(name), client_packages(name, total_sessions, order_id, status)`)
       .order('collected_at', { ascending: false });
 
     // "Needs date review" shows confirmed collections whose payment landed in a different month.
@@ -77,78 +79,107 @@ export default function AdminRemittanceReview({ userEmail, userRole, userUserId 
 
   async function confirmCollection(c: CollectionRow, confirmedAmount: number, receiptNumber: string, confirmationNotes: string) {
     setError(null);
+    const purpose = c.purpose ?? 'service';
+    const isPkgSession = purpose === 'package_session';
+    const isPkgPayment = purpose === 'package_purchase' || purpose === 'package_balance';
+    const pkg = c.client_packages ?? null;
     const isSponsored = c.payment_method === 'sponsored';
-    if (!isSponsored && confirmedAmount <= 0) { setError('Confirmed amount must be greater than zero.'); return; }
-    if (isSponsored && confirmedAmount < 0) { setError('Confirmed amount cannot be negative.'); return; }
+    const noCash = isSponsored || isPkgSession;
+
+    if (!noCash && confirmedAmount <= 0) { setError('Confirmed amount must be greater than zero.'); return; }
+    if (noCash && confirmedAmount < 0) { setError('Confirmed amount cannot be negative.'); return; }
+    if (isPkgSession && confirmedAmount !== 0) { setError('A package session carries no payment. The confirmed amount must be 0.'); return; }
+    if (isPkgPayment && confirmedAmount > c.amount_received) { setError('The confirmed amount cannot be more than the amount the nurse recorded.'); return; }
     if (!userUserId) { setError('Unable to identify your account.'); return; }
+    if ((isPkgSession || isPkgPayment) && !pkg) { setError('The package for this collection could not be found.'); return; }
+    if ((isPkgSession || isPkgPayment) && pkg!.status === 'void') { setError('This package is void. Reject this collection instead of confirming it.'); return; }
+    if (isPkgPayment && !pkg!.order_id) { setError('This package has no billing order. Contact support before confirming.'); return; }
 
     // Idempotency: check if already confirmed
     if (c.status === 'confirmed') { setError('This collection is already confirmed.'); return; }
     if (c.official_payment_id) { setError('Official payment already exists for this collection.'); return; }
 
-    // Fetch or create order for this appointment
-    let orderId: string | null = null;
-    const { data: existingOrder } = await supabase
-      .from('orders')
-      .select('id')
-      .eq('appointment_id', c.appointment_id)
-      .maybeSingle();
-
-    if (existingOrder) {
-      orderId = existingOrder.id;
-    } else if (c.appointment_id) {
-      const { data: newOrder, error: orderErr } = await supabase
-        .from('orders')
-        .insert({
-          client_id: c.client_id!,
-          appointment_id: c.appointment_id,
-          total_amount: c.amount_due,
-          status: 'paid',
-          created_by: userUserId,
-        })
-        .select('id')
-        .single();
-      if (!orderErr && newOrder) orderId = newOrder.id;
-    }
-
     // The payment belongs to the day the money was received, not the day it was confirmed.
     const receivedOn = collectionReceivedDate(c);
     const paidAt = paidAtForDate(receivedOn);
 
-    // Create official payment record
-    const { data: payment, error: paymentErr } = await supabase
-      .from('payments')
-      .insert({
-        order_id: orderId ?? '00000000-0000-0000-0000-000000000000',
-        client_id: c.client_id!,
-        amount: confirmedAmount,
-        method: isSponsored ? 'sponsored' : (c.payment_method === 'wire' ? 'bank' : c.payment_method === 'check' ? 'other' : 'cash'),
-        reference: c.reference_number ?? c.check_number ?? c.remittance_reference ?? null,
-        paid_at: paidAt,
-        recorded_by: userUserId,
-        appointment_id: c.appointment_id,
-      })
-      .select('id')
-      .single();
+    let payment: { id: string } | null = null;
+    let finTxn: { id: string } | null = null;
+    let finErr: unknown = null;
 
-    if (paymentErr || !payment) { setError('Failed to create official payment record.'); return; }
+    // A package session uses a prepaid session: no payment, no sales entry, no order.
+    if (!isPkgSession) {
+      let orderId: string | null = null;
+      if (isPkgPayment) {
+        orderId = pkg!.order_id;
+      } else {
+        // Fetch or create order for this appointment
+        const { data: existingOrder } = await supabase
+          .from('orders')
+          .select('id')
+          .eq('appointment_id', c.appointment_id)
+          .maybeSingle();
 
-    // Create finance transaction (income)
-    const { data: finTxn, error: finErr } = await supabase
-      .from('finance_transactions')
-      .insert({
-        type: 'income',
-        amount: confirmedAmount,
-        date: receivedOn,
-        category: isSponsored ? 'Sponsored Treatment' : 'Service Revenue',
-        description: isSponsored ? `Sponsored treatment — ${c.collection_number}` : `Confirmed nurse collection ${c.collection_number}`,
-        reference: receiptNumber || c.collection_number,
-        appointment_id: c.appointment_id,
-        created_by: userUserId,
-        created_by_email: userEmail,
-      })
-      .select('id')
-      .single();
+        if (existingOrder) {
+          orderId = existingOrder.id;
+        } else if (c.appointment_id) {
+          const { data: newOrder, error: orderErr } = await supabase
+            .from('orders')
+            .insert({
+              client_id: c.client_id!,
+              appointment_id: c.appointment_id,
+              total_amount: c.amount_due,
+              status: 'paid',
+              created_by: userUserId,
+            })
+            .select('id')
+            .single();
+          if (!orderErr && newOrder) orderId = newOrder.id;
+        }
+      }
+
+      // Create official payment record
+      const { data: newPayment, error: paymentErr } = await supabase
+        .from('payments')
+        .insert({
+          order_id: orderId ?? '00000000-0000-0000-0000-000000000000',
+          client_id: c.client_id!,
+          amount: confirmedAmount,
+          method: isSponsored ? 'sponsored' : (c.payment_method === 'wire' ? 'bank' : c.payment_method === 'check' ? 'other' : 'cash'),
+          reference: c.reference_number ?? c.check_number ?? c.remittance_reference ?? null,
+          paid_at: paidAt,
+          recorded_by: userUserId,
+          appointment_id: isPkgPayment ? null : c.appointment_id,
+        })
+        .select('id')
+        .single();
+
+      if (paymentErr || !newPayment) { setError('Failed to create official payment record.'); return; }
+      payment = newPayment;
+
+      // Create finance transaction (income)
+      const category = isPkgPayment ? 'Package Revenue' : isSponsored ? 'Sponsored Treatment' : 'Service Revenue';
+      const description = isPkgPayment
+        ? `${purpose === 'package_purchase' ? 'Package purchase' : 'Payment toward package balance'} — ${pkg!.name} (${c.collection_number})`
+        : isSponsored ? `Sponsored treatment — ${c.collection_number}` : `Confirmed nurse collection ${c.collection_number}`;
+      const finRes = await supabase
+        .from('finance_transactions')
+        .insert({
+          type: 'income',
+          amount: confirmedAmount,
+          date: receivedOn,
+          category,
+          description,
+          reference: receiptNumber || c.collection_number,
+          appointment_id: isPkgPayment ? null : c.appointment_id,
+          created_by: userUserId,
+          created_by_email: userEmail,
+        })
+        .select('id')
+        .single();
+      finTxn = finRes.data;
+      finErr = finRes.error;
+    }
 
     // Update collection to confirmed
     const { error: updateErr } = await supabase
@@ -161,7 +192,7 @@ export default function AdminRemittanceReview({ userEmail, userRole, userUserId 
         confirmed_amount: confirmedAmount,
         receipt_number: receiptNumber.trim() || null,
         confirmation_notes: confirmationNotes.trim() || null,
-        official_payment_id: payment.id,
+        official_payment_id: payment?.id ?? null,
         official_finance_txn_id: finErr ? null : finTxn?.id ?? null,
       })
       .eq('id', c.id)
@@ -183,32 +214,45 @@ export default function AdminRemittanceReview({ userEmail, userRole, userUserId 
       reference_number: receiptNumber.trim() || null,
     });
 
-    await supabase.from('nurse_collection_audit').insert({
-      collection_id: c.id,
-      action: 'official_payment_created',
-      performed_by: userUserId,
-      performed_by_email: userEmail,
-      role: userRole,
-      previous_status: c.status,
-      new_status: 'confirmed',
-      amount: confirmedAmount,
-      payment_method: c.payment_method,
-      new_value: { payment_id: payment.id, finance_txn_id: finTxn?.id ?? null } as any,
-    });
+    if (payment) {
+      await supabase.from('nurse_collection_audit').insert({
+        collection_id: c.id,
+        action: 'official_payment_created',
+        performed_by: userUserId,
+        performed_by_email: userEmail,
+        role: userRole,
+        previous_status: c.status,
+        new_status: 'confirmed',
+        amount: confirmedAmount,
+        payment_method: c.payment_method,
+        new_value: { payment_id: payment.id, finance_txn_id: finTxn?.id ?? null } as any,
+      });
+    }
 
-    // Update appointment payment status
-    if (c.appointment_id) {
+    // A package payment moves the package order from unpaid toward paid.
+    if (isPkgPayment && c.client_package_id) {
+      await supabase.rpc('sync_package_order', { p_package_id: c.client_package_id });
+    }
+
+    // Update appointment payment status. Purchases and balance payments belong to the
+    // package, so they leave the appointment alone.
+    if (c.appointment_id && !isPkgPayment) {
       await supabase.from('appointments').update({
         payment_status: 'paid',
         payment_amount: confirmedAmount,
         payment_method: c.payment_method,
+        ...(isPkgSession ? { payment_reference: sessionLabel(c.package_session_no, pkg!.total_sessions) } : {}),
         payment_recorded_at: paidAt,
       }).eq('id', c.appointment_id);
     }
 
-    setSuccessMsg(isSponsored
-      ? `Sponsored collection ${c.collection_number} confirmed. Sponsored Value recorded.`
-      : `Collection ${c.collection_number} confirmed. Official payment recorded.`);
+    setSuccessMsg(isPkgSession
+      ? `Package session ${sessionLabel(c.package_session_no, pkg!.total_sessions)} confirmed. No payment was created.`
+      : isPkgPayment
+        ? `Collection ${c.collection_number} confirmed. Payment recorded against package "${pkg!.name}".`
+        : isSponsored
+          ? `Sponsored collection ${c.collection_number} confirmed. Sponsored Value recorded.`
+          : `Collection ${c.collection_number} confirmed. Official payment recorded.`);
     setTimeout(() => setSuccessMsg(null), 5000);
     setDetailTarget(null);
     load();
@@ -368,7 +412,9 @@ export default function AdminRemittanceReview({ userEmail, userRole, userUserId 
                       <td className="px-4 py-3 text-sm text-slate-600">{c.clients?.full_name ?? c.payer_name ?? '—'}</td>
                       <td className="px-4 py-3 text-xs text-slate-500">{c.appointments ? `${c.appointments.scheduled_date} ${c.appointments.scheduled_time}` : '—'}</td>
                       <td className="px-4 py-3 text-sm font-bold text-slate-700">₱{c.amount_received.toLocaleString()}</td>
-                      <td className="px-4 py-3 text-xs text-slate-500 capitalize">{c.payment_method === 'sponsored' ? <span className="inline-flex items-center px-2 py-0.5 rounded-full border text-[10px] font-bold text-teal-700 bg-teal-50 border-teal-200">Sponsored</span> : c.payment_method}</td>
+                      <td className="px-4 py-3 text-xs text-slate-500 capitalize">{c.payment_method === 'sponsored' ? <span className="inline-flex items-center px-2 py-0.5 rounded-full border text-[10px] font-bold text-teal-700 bg-teal-50 border-teal-200">Sponsored</span>
+                        : c.payment_method === 'package' ? <span className="inline-flex items-center px-2 py-0.5 rounded-full border text-[10px] font-bold text-violet-700 bg-violet-50 border-violet-200">{sessionLabel(c.package_session_no, c.client_packages?.total_sessions ?? 0)}</span>
+                        : <>{c.payment_method}{c.purpose === 'package_purchase' && <span className="ml-1.5 inline-flex items-center px-2 py-0.5 rounded-full border text-[10px] font-bold text-violet-700 bg-violet-50 border-violet-200 normal-case">Package purchase</span>}{c.purpose === 'package_balance' && <span className="ml-1.5 inline-flex items-center px-2 py-0.5 rounded-full border text-[10px] font-bold text-violet-700 bg-violet-50 border-violet-200 normal-case">Package balance</span>}</>}</td>
                       <td className="px-4 py-3 text-xs text-slate-500">{resolveMemberName(c.collected_by_email, memberLookup)}</td>
                       <td className="px-4 py-3 text-xs text-slate-500">
                         {fmtReceivedDate(collectionReceivedDate(c))} <span className="text-slate-400">({ageHrs}h ago)</span>
@@ -461,6 +507,15 @@ function RemittanceDetail({
               <DetailItem icon={Calendar} label="Appointment" value={collection.appointments ? `${collection.appointments.scheduled_date} ${collection.appointments.scheduled_time}` : '—'} />
               <DetailItem icon={CreditCard} label="Amount Received" value={`₱${collection.amount_received.toLocaleString()}`} />
               <DetailItem icon={Banknote} label="Payment Method" value={collection.payment_method} />
+              {collection.purpose && collection.purpose !== 'service' && collection.client_packages && (
+                <DetailItem
+                  icon={Receipt}
+                  label={collection.purpose === 'package_session' ? 'Package Session' : collection.purpose === 'package_purchase' ? 'Package Purchase' : 'Package Balance Payment'}
+                  value={collection.purpose === 'package_session'
+                    ? `${sessionLabel(collection.package_session_no, collection.client_packages.total_sessions)} · ${collection.client_packages.name}`
+                    : collection.client_packages.name}
+                />
+              )}
               {collection.reference_number && <DetailItem icon={FileText} label="Reference Number" value={collection.reference_number} />}
               {collection.check_number && <DetailItem icon={FileText} label="Check Number" value={collection.check_number} />}
               <DetailItem icon={User} label="Collected By" value={resolveMemberName(collection.collected_by_email, memberLookup)} />

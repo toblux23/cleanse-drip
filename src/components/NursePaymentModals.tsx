@@ -1,14 +1,16 @@
 import { useState, useEffect } from 'react';
 import {
   X, Loader2, AlertCircle, CheckCircle, CreditCard, Building2, Banknote,
-  Receipt, Upload, FileText, ArrowRight, ShieldCheck, Gift,
+  Receipt, Upload, FileText, ArrowRight, ShieldCheck, Gift, Layers,
 } from 'lucide-react';
 import {
   supabase, type NurseCollection, type CollectionPaymentMethod,
   type RemittanceMethod, type CollectionStatus, COLLECTION_STATUS_CFG,
+  type CollectionPurpose, type ClientPackageSummary,
 } from '../lib/supabase';
 import ReceivedDateField, { validateReceivedDate } from './ReceivedDateField';
-import { manilaToday } from '../lib/paymentDates';
+import { manilaToday, fmtReceivedDate } from '../lib/paymentDates';
+import { loadClientPackages, usablePackages, owingPackages, unpaidAmount } from '../lib/packages';
 import { useHasPermission } from '../lib/usePermission';
 
 // ─── Record Payment Modal ────────────────────────────────────────────────────
@@ -24,6 +26,14 @@ interface AppointmentInfo {
   amount_due: number;
 }
 
+type PayType = 'service' | 'package_purchase' | 'package_balance';
+
+const PAY_TYPE_OPTIONS: { key: PayType; label: string; hint: string }[] = [
+  { key: 'service', label: 'Service payment', hint: 'Pay for this visit, or use a package session' },
+  { key: 'package_purchase', label: 'Buy a package', hint: 'Prepaid sessions, paid in full or in part' },
+  { key: 'package_balance', label: 'Package balance', hint: 'Payment toward an unpaid package' },
+];
+
 export function RecordPaymentModal({
   appointment,
   nurseEmail,
@@ -37,6 +47,7 @@ export function RecordPaymentModal({
   onClose: () => void;
   onSaved: () => void;
 }) {
+  const [payType, setPayType] = useState<PayType>('service');
   const [amountReceived, setAmountReceived] = useState(appointment.amount_due > 0 ? String(appointment.amount_due) : '');
   const [paymentMethod, setPaymentMethod] = useState<CollectionPaymentMethod>('cash');
   const [referenceNumber, setReferenceNumber] = useState('');
@@ -50,7 +61,57 @@ export function RecordPaymentModal({
   const [receivedReason, setReceivedReason] = useState('');
   const canBackdate = useHasPermission('payments.backdate');
 
+  // Packages
+  const [packages, setPackages] = useState<ClientPackageSummary[]>([]);
+  const [packagesLoading, setPackagesLoading] = useState(false);
+  const [selectedPackageId, setSelectedPackageId] = useState('');
+  const [pkgName, setPkgName] = useState('');
+  const [pkgSessions, setPkgSessions] = useState('10');
+  const [pkgPrice, setPkgPrice] = useState('');
+  const [pkgValidity, setPkgValidity] = useState('365');
+
+  const hasClient = !!appointment.client_id;
+  const isSessionUse = payType === 'service' && paymentMethod === 'package';
+  const isNoCash = paymentMethod === 'sponsored' || isSessionUse;
   const remainingBalance = appointment.amount_due;
+  const usable = usablePackages(packages);
+  const owing = owingPackages(packages);
+  const selectedPackage = packages.find(p => p.id === selectedPackageId) ?? null;
+
+  useEffect(() => {
+    if (!appointment.client_id) { setPackages([]); return; }
+    let cancelled = false;
+    setPackagesLoading(true);
+    loadClientPackages(appointment.client_id).then(list => {
+      if (cancelled) return;
+      setPackages(list);
+      setPackagesLoading(false);
+    });
+    return () => { cancelled = true; };
+  }, [appointment.client_id]);
+
+  // Keep the chosen package valid for the current mode.
+  useEffect(() => {
+    const pool = isSessionUse ? usable : payType === 'package_balance' ? owing : [];
+    if (pool.length === 0) { setSelectedPackageId(''); return; }
+    if (!pool.some(p => p.id === selectedPackageId)) setSelectedPackageId(pool[0].id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [packages, payType, paymentMethod]);
+
+  // Prefill the balance payment with the amount still unpaid on the chosen package.
+  useEffect(() => {
+    if (payType === 'package_balance' && selectedPackage) setAmountReceived(String(unpaidAmount(selectedPackage)));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [payType, selectedPackageId]);
+
+  function changePayType(next: PayType) {
+    setPayType(next);
+    setError(null);
+    // Package and sponsored methods only apply to service payments
+    if (next !== 'service' && (paymentMethod === 'sponsored' || paymentMethod === 'package')) setPaymentMethod('cash');
+    if (next === 'service') setAmountReceived(appointment.amount_due > 0 ? String(appointment.amount_due) : '');
+    if (next === 'package_purchase') setAmountReceived(pkgPrice);
+  }
 
   async function uploadProof(file: File): Promise<string | null> {
     const ext = file.name.split('.').pop() || 'jpg';
@@ -68,10 +129,39 @@ export function RecordPaymentModal({
     setError(null);
     const amt = parseFloat(amountReceived);
     const isSponsored = paymentMethod === 'sponsored';
-    if (!isSponsored && (isNaN(amt) || amt <= 0)) { setError('Amount received must be greater than zero.'); return; }
-    if (!isSponsored && remainingBalance > 0 && amt > remainingBalance) {
-      setError(`Amount received (₱${amt.toLocaleString()}) exceeds the remaining balance (₱${remainingBalance.toLocaleString()}).`); return;
+    const purpose: CollectionPurpose = isSessionUse ? 'package_session' : payType;
+
+    if (purpose !== 'service' && !appointment.client_id) { setError('Package payments need a client record.'); return; }
+
+    if (purpose === 'service') {
+      if (!isSponsored && (isNaN(amt) || amt <= 0)) { setError('Amount received must be greater than zero.'); return; }
+      if (!isSponsored && remainingBalance > 0 && amt > remainingBalance) {
+        setError(`Amount received (₱${amt.toLocaleString()}) exceeds the remaining balance (₱${remainingBalance.toLocaleString()}).`); return;
+      }
     }
+    if (purpose === 'package_session') {
+      if (!selectedPackage) { setError('Choose the package to use for this session.'); return; }
+    }
+    if (purpose === 'package_balance') {
+      if (!selectedPackage) { setError('Choose the package this payment is for.'); return; }
+      if (isNaN(amt) || amt <= 0) { setError('Amount received must be greater than zero.'); return; }
+      if (amt > unpaidAmount(selectedPackage)) {
+        setError(`Amount (₱${amt.toLocaleString()}) exceeds the unpaid package balance (₱${unpaidAmount(selectedPackage).toLocaleString()}).`); return;
+      }
+    }
+    let pkgPriceNum = 0, pkgSessionsNum = 0, pkgValidityNum = 0;
+    if (purpose === 'package_purchase') {
+      pkgPriceNum = parseFloat(pkgPrice);
+      pkgSessionsNum = parseInt(pkgSessions, 10);
+      pkgValidityNum = parseInt(pkgValidity, 10);
+      if (!pkgName.trim()) { setError('Enter the package name.'); return; }
+      if (!Number.isInteger(pkgSessionsNum) || pkgSessionsNum < 1 || pkgSessionsNum > 200) { setError('Total sessions must be between 1 and 200.'); return; }
+      if (isNaN(pkgPriceNum) || pkgPriceNum <= 0) { setError('Enter the package price.'); return; }
+      if (!Number.isInteger(pkgValidityNum) || pkgValidityNum < 1 || pkgValidityNum > 3650) { setError('Validity must be between 1 and 3650 days.'); return; }
+      if (isNaN(amt) || amt <= 0) { setError('Enter the amount received now (a down payment or the full price).'); return; }
+      if (amt > pkgPriceNum) { setError('The amount received cannot be more than the package price.'); return; }
+    }
+
     if (paymentMethod === 'check' && !checkNumber.trim()) { setError('Check number is required for check payments.'); return; }
     if (paymentMethod === 'wire' && !referenceNumber.trim()) { setError('Reference number is required for wire/bank transfer.'); return; }
     if (!nurseUserId) { setError('Unable to identify your account. Please sign in again.'); return; }
@@ -86,20 +176,46 @@ export function RecordPaymentModal({
       if (!proofUrl) { setError('Failed to upload proof of payment. Please try again.'); setSaving(false); return; }
     }
 
+    // A purchase creates the package first; the payment is then linked to it.
+    let packageId: string | null = purpose === 'package_session' || purpose === 'package_balance' ? selectedPackage!.id : null;
+    if (purpose === 'package_purchase') {
+      const { data: newPkg, error: pkgErr } = await supabase.rpc('create_client_package', {
+        p_client_id: appointment.client_id,
+        p_name: pkgName.trim(),
+        p_total_sessions: pkgSessionsNum,
+        p_price: pkgPriceNum,
+        p_validity_days: pkgValidityNum,
+        p_purchased_on: receivedDate,
+        p_branch_id: appointment.branch_id,
+      });
+      if (pkgErr || !newPkg) {
+        setError(pkgErr?.message.includes('Permission denied')
+          ? 'You do not have permission to create this package.'
+          : `Could not create the package: ${pkgErr?.message ?? 'unknown error'}`);
+        setSaving(false); return;
+      }
+      packageId = newPkg as string;
+    }
+
     // Generate collection number via RPC
     const { data: colNum } = await supabase.rpc('generate_collection_number');
 
     const now = new Date().toISOString();
+    const noCash = isSponsored || purpose === 'package_session';
+    const amountDue = purpose === 'package_purchase' ? pkgPriceNum
+      : purpose === 'package_balance' ? unpaidAmount(selectedPackage!)
+      : noCash ? 0 : appointment.amount_due;
 
     const insertPayload = {
       collection_number: colNum ?? `NC-${Date.now()}`,
-      appointment_id: appointment.id || null,
+      // Purchases and balance payments belong to the package, not to this visit
+      appointment_id: purpose === 'package_purchase' || purpose === 'package_balance' ? null : (appointment.id || null),
       client_id: appointment.client_id,
       branch_id: appointment.branch_id,
       service: appointment.service,
-      amount_due: isSponsored ? 0 : appointment.amount_due,
-      amount_received: isSponsored ? 0 : amt,
-      payment_method: paymentMethod,
+      amount_due: amountDue,
+      amount_received: noCash ? 0 : amt,
+      payment_method: purpose === 'package_session' ? 'package' : paymentMethod,
       reference_number: paymentMethod === 'wire' ? referenceNumber.trim() : (referenceNumber.trim() || null),
       check_number: paymentMethod === 'check' ? checkNumber.trim() : null,
       payer_name: payerName.trim(),
@@ -108,6 +224,8 @@ export function RecordPaymentModal({
       collected_at: now,
       received_date: receivedDate,
       received_date_reason: receivedDate < manilaToday() ? receivedReason.trim() : null,
+      purpose,
+      client_package_id: packageId,
       notes: notes.trim() || null,
       proof_url: proofUrl,
       status: 'collected_by_nurse' as CollectionStatus,
@@ -120,7 +238,17 @@ export function RecordPaymentModal({
       .single();
 
     if (insertErr || !inserted) {
-      setError('Failed to record payment collection.'); setSaving(false); return;
+      const msg = insertErr?.message ?? '';
+      if (purpose === 'package_purchase') {
+        setError('The package was created but the payment could not be recorded. Record it under "Package balance" so it is not lost.');
+      } else if (/no remaining sessions|expired on|void|different client|before the package/.test(msg)) {
+        setError(msg);
+      } else if (/unpaid package balance/.test(msg)) {
+        setError('That amount is more than the unpaid package balance.');
+      } else {
+        setError('Failed to record payment collection.');
+      }
+      setSaving(false); return;
     }
 
     // Audit trail
@@ -133,14 +261,29 @@ export function RecordPaymentModal({
       previous_status: null,
       new_status: 'collected_by_nurse',
       new_value: insertPayload as any,
-      amount: amt,
-      payment_method: paymentMethod,
+      amount: noCash ? 0 : amt,
+      payment_method: insertPayload.payment_method,
       reference_number: referenceNumber.trim() || checkNumber.trim() || null,
     });
 
     setSaving(false);
     onSaved();
   }
+
+  const methodTiles = ([
+    { key: 'cash', label: 'Cash', icon: Banknote },
+    { key: 'check', label: 'Check', icon: FileText },
+    { key: 'wire', label: 'Wire / Bank Transfer', icon: Building2 },
+    ...(payType === 'service'
+      ? [{ key: 'sponsored', label: 'Sponsored', icon: Gift }, { key: 'package', label: 'Package', icon: Layers }]
+      : []),
+  ] as { key: CollectionPaymentMethod; label: string; icon: React.ElementType }[]);
+
+  const dateLabel = isSessionUse ? 'Session Date'
+    : payType === 'package_purchase' ? 'Package Purchase Date'
+    : 'Date Payment Received';
+
+  const pickerPool = isSessionUse ? usable : owing;
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm p-4" onClick={onClose}>
@@ -169,14 +312,107 @@ export function RecordPaymentModal({
             )}
           </div>
 
+          {/* What this payment is for */}
+          <div>
+            <label className="text-xs font-bold text-slate-500 uppercase tracking-wide mb-2 block">Payment For</label>
+            <div className="grid grid-cols-3 gap-2">
+              {PAY_TYPE_OPTIONS.map(o => {
+                const disabled = o.key !== 'service' && !hasClient;
+                return (
+                  <button key={o.key} type="button" disabled={disabled} onClick={() => changePayType(o.key)} title={o.hint}
+                    className={`px-2 py-2.5 rounded-xl border-2 text-xs font-bold transition-all disabled:opacity-40 ${payType === o.key ? 'border-teal-500 bg-teal-50 text-teal-700' : 'border-slate-200 text-slate-500 hover:bg-slate-50'}`}>
+                    {o.label}
+                  </button>
+                );
+              })}
+            </div>
+            {!hasClient && <p className="text-xs text-slate-400 mt-1">Package options need a client record on this appointment.</p>}
+          </div>
+
+          {/* New package details */}
+          {payType === 'package_purchase' && (
+            <div className="border border-teal-200 bg-teal-50/40 rounded-xl p-3 space-y-3">
+              <div>
+                <label className="text-xs font-bold text-slate-500 uppercase tracking-wide mb-1.5 block">Package Name <span className="text-red-500">*</span></label>
+                <input type="text" value={pkgName} onChange={e => setPkgName(e.target.value)} placeholder="e.g. IV Glow 10-Session Package"
+                  className="w-full px-4 py-2.5 border border-slate-200 rounded-xl text-sm bg-white focus:outline-none focus:ring-2 focus:ring-teal-400" />
+              </div>
+              <div className="grid grid-cols-3 gap-3">
+                <div>
+                  <label className="text-xs font-bold text-slate-500 uppercase tracking-wide mb-1.5 block">Sessions <span className="text-red-500">*</span></label>
+                  <input type="number" min="1" max="200" step="1" value={pkgSessions} onChange={e => setPkgSessions(e.target.value)}
+                    className="w-full px-3 py-2.5 border border-slate-200 rounded-xl text-sm bg-white focus:outline-none focus:ring-2 focus:ring-teal-400" />
+                </div>
+                <div>
+                  <label className="text-xs font-bold text-slate-500 uppercase tracking-wide mb-1.5 block">Price (₱) <span className="text-red-500">*</span></label>
+                  <input type="number" min="0" step="0.01" value={pkgPrice}
+                    onChange={e => { setPkgPrice(e.target.value); setAmountReceived(e.target.value); }}
+                    className="w-full px-3 py-2.5 border border-slate-200 rounded-xl text-sm bg-white focus:outline-none focus:ring-2 focus:ring-teal-400" />
+                </div>
+                <div>
+                  <label className="text-xs font-bold text-slate-500 uppercase tracking-wide mb-1.5 block">Valid (days) <span className="text-red-500">*</span></label>
+                  <input type="number" min="1" max="3650" step="1" value={pkgValidity} onChange={e => setPkgValidity(e.target.value)}
+                    className="w-full px-3 py-2.5 border border-slate-200 rounded-xl text-sm bg-white focus:outline-none focus:ring-2 focus:ring-teal-400" />
+                </div>
+              </div>
+              <p className="text-xs text-slate-500">
+                Set the price to what the client actually agreed to pay. Sessions can be used until {validityEndText(receivedDate, pkgValidity)}.
+              </p>
+            </div>
+          )}
+
+          {/* Package picker: use a session, or pay a balance */}
+          {(isSessionUse || payType === 'package_balance') && (
+            <div>
+              <label className="text-xs font-bold text-slate-500 uppercase tracking-wide mb-2 block">
+                {isSessionUse ? 'Package To Use' : 'Package Being Paid'} <span className="text-red-500">*</span>
+              </label>
+              {packagesLoading ? (
+                <p className="text-xs text-slate-400 flex items-center gap-2"><Loader2 className="w-3.5 h-3.5 animate-spin" /> Loading packages...</p>
+              ) : pickerPool.length === 0 ? (
+                <div className="bg-amber-50 border border-amber-200 rounded-xl p-3">
+                  <p className="text-xs text-amber-700 font-medium leading-relaxed">
+                    {isSessionUse
+                      ? (packages.length === 0
+                          ? 'This client has no package yet. Use "Buy a package" to record the purchase first.'
+                          : 'This client has no package that can be used: every package is used up, expired or void. Ask an administrator to extend one, or record a normal payment.')
+                      : 'This client has no package with an unpaid balance.'}
+                  </p>
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  {pickerPool.map(p => (
+                    <button key={p.id} type="button" onClick={() => setSelectedPackageId(p.id)}
+                      className={`w-full text-left p-3 rounded-xl border-2 transition-all ${selectedPackageId === p.id ? 'border-teal-500 bg-teal-50' : 'border-slate-200 hover:bg-slate-50'}`}>
+                      <p className="text-sm font-bold text-slate-700">{p.name}</p>
+                      <p className="text-xs text-slate-500 mt-0.5">
+                        {isSessionUse
+                          ? `${p.used_sessions} of ${p.total_sessions} used · ${p.remaining_sessions} remaining · valid until ${fmtReceivedDate(p.expires_on)}`
+                          : `Unpaid ₱${unpaidAmount(p).toLocaleString()} of ₱${p.price.toLocaleString()}${p.pending_amount > 0 ? ` · ₱${p.pending_amount.toLocaleString()} awaiting confirmation` : ''}`}
+                      </p>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
           {/* Amount received */}
           <div>
-            <label className="text-xs font-bold text-slate-500 uppercase tracking-wide mb-1.5 block">Amount Received (₱) <span className="text-red-500">*</span></label>
-            <input type="number" step="0.01" min="0" value={amountReceived} onChange={e => setAmountReceived(e.target.value)}
+            <label className="text-xs font-bold text-slate-500 uppercase tracking-wide mb-1.5 block">
+              {payType === 'package_purchase' ? 'Amount Received Now (₱)' : 'Amount Received (₱)'} <span className="text-red-500">*</span>
+            </label>
+            <input type="number" step="0.01" min="0" value={isNoCash ? '' : amountReceived} onChange={e => setAmountReceived(e.target.value)}
               className="w-full px-4 py-2.5 border border-slate-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-teal-400"
-              placeholder="0.00" disabled={paymentMethod === 'sponsored'} />
-            {paymentMethod === 'sponsored' ? (
+              placeholder="0.00" disabled={isNoCash} />
+            {isSessionUse ? (
+              <p className="text-xs text-slate-400 mt-1">Package sessions are recorded at ₱0.00. The money was recorded when the package was bought, so this adds no sales.</p>
+            ) : paymentMethod === 'sponsored' ? (
               <p className="text-xs text-slate-400 mt-1">Sponsored treatments are recorded at ₱0.00. The service value is tracked separately in financial reports.</p>
+            ) : payType === 'package_purchase' ? (
+              <p className="text-xs text-slate-400 mt-1">Enter the full price, or the down payment if the client will pay the rest later.</p>
+            ) : payType === 'package_balance' && selectedPackage ? (
+              <p className="text-xs text-slate-400 mt-1">Unpaid package balance: ₱{unpaidAmount(selectedPackage).toLocaleString()}</p>
             ) : remainingBalance > 0 ? (
               <p className="text-xs text-slate-400 mt-1">Remaining balance: ₱{remainingBalance.toLocaleString()}</p>
             ) : null}
@@ -186,12 +422,7 @@ export function RecordPaymentModal({
           <div>
             <label className="text-xs font-bold text-slate-500 uppercase tracking-wide mb-2 block">Payment Method <span className="text-red-500">*</span></label>
             <div className="grid grid-cols-3 gap-2">
-              {([
-                { key: 'cash', label: 'Cash', icon: Banknote },
-                { key: 'check', label: 'Check', icon: FileText },
-                { key: 'wire', label: 'Wire / Bank Transfer', icon: Building2 },
-                { key: 'sponsored', label: 'Sponsored', icon: Gift },
-              ] as { key: CollectionPaymentMethod; label: string; icon: React.ElementType }[]).map(m => (
+              {methodTiles.map(m => (
                 <button key={m.key} onClick={() => setPaymentMethod(m.key)}
                   className={`flex flex-col items-center gap-1.5 p-3 rounded-xl border-2 transition-all ${paymentMethod === m.key ? 'border-teal-500 bg-teal-50 text-teal-700' : 'border-slate-200 text-slate-500 hover:bg-slate-50'}`}>
                   <m.icon className="w-5 h-5" />
@@ -222,12 +453,14 @@ export function RecordPaymentModal({
           )}
 
           {/* Payer name */}
-          <div>
-            <label className="text-xs font-bold text-slate-500 uppercase tracking-wide mb-1.5 block">Payer Name</label>
-            <input type="text" value={payerName} onChange={e => setPayerName(e.target.value)}
-              className="w-full px-4 py-2.5 border border-slate-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-teal-400"
-              placeholder="Payer name" />
-          </div>
+          {!isSessionUse && (
+            <div>
+              <label className="text-xs font-bold text-slate-500 uppercase tracking-wide mb-1.5 block">Payer Name</label>
+              <input type="text" value={payerName} onChange={e => setPayerName(e.target.value)}
+                className="w-full px-4 py-2.5 border border-slate-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-teal-400"
+                placeholder="Payer name" />
+            </div>
+          )}
 
           {/* Date the money was actually received */}
           <ReceivedDateField
@@ -236,6 +469,7 @@ export function RecordPaymentModal({
             reason={receivedReason}
             onReasonChange={setReceivedReason}
             canBackdate={canBackdate}
+            label={dateLabel}
           />
 
           {/* Received by (locked) */}
@@ -247,22 +481,30 @@ export function RecordPaymentModal({
           </div>
 
           {/* Proof of payment */}
-          <div>
-            <label className="text-xs font-bold text-slate-500 uppercase tracking-wide mb-1.5 block">Proof of Payment (optional)</label>
-            <input type="file" accept="image/*,application/pdf" onChange={e => setProofFile(e.target.files?.[0] ?? null)}
-              className="w-full text-sm text-slate-500 file:mr-3 file:py-2 file:px-4 file:rounded-lg file:border-0 file:bg-teal-50 file:text-teal-700 file:font-semibold hover:file:bg-teal-100" />
-            {proofFile && <p className="text-xs text-slate-400 mt-1">Selected: {proofFile.name}</p>}
-          </div>
+          {!isSessionUse && (
+            <div>
+              <label className="text-xs font-bold text-slate-500 uppercase tracking-wide mb-1.5 block">Proof of Payment (optional)</label>
+              <input type="file" accept="image/*,application/pdf" onChange={e => setProofFile(e.target.files?.[0] ?? null)}
+                className="w-full text-sm text-slate-500 file:mr-3 file:py-2 file:px-4 file:rounded-lg file:border-0 file:bg-teal-50 file:text-teal-700 file:font-semibold hover:file:bg-teal-100" />
+              {proofFile && <p className="text-xs text-slate-400 mt-1">Selected: {proofFile.name}</p>}
+            </div>
+          )}
 
           {/* Notes */}
           <div>
             <label className="text-xs font-bold text-slate-500 uppercase tracking-wide mb-1.5 block">Notes</label>
             <textarea value={notes} onChange={e => setNotes(e.target.value)} rows={2}
               className="w-full px-4 py-2.5 border border-slate-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-teal-400 resize-none"
-              placeholder="Optional notes..." />
+              placeholder={isSessionUse ? 'Optional. The "Package n/total" note is added automatically.' : 'Optional notes...'} />
           </div>
 
-          {paymentMethod === 'sponsored' ? (
+          {isSessionUse ? (
+            <div className="bg-teal-50 border border-teal-200 rounded-xl p-3">
+              <p className="text-xs text-teal-700 font-medium leading-relaxed">
+                <strong>Package session.</strong> This uses one prepaid session and is numbered automatically (for example "Package 2/10"). No payment or sales entry is created. It goes to admin review with ₱0.00 to remit.
+              </p>
+            </div>
+          ) : paymentMethod === 'sponsored' ? (
             <div className="bg-teal-50 border border-teal-200 rounded-xl p-3">
               <p className="text-xs text-teal-700 font-medium leading-relaxed">
                 <strong>Sponsored treatment.</strong> No cash collection is required. The service value will be tracked as Sponsored Value in financial reports, separate from cash revenue. This will still appear in remittance review, clearly labeled as Sponsored, contributing ₱0.00 to nurse remittance.
@@ -280,12 +522,20 @@ export function RecordPaymentModal({
           <button onClick={handleSave} disabled={saving}
             className="w-full flex items-center justify-center gap-2 px-4 py-3 text-sm font-bold text-white bg-teal-600 hover:bg-teal-700 rounded-xl transition-colors disabled:opacity-50">
             {saving ? <Loader2 className="w-4 h-4 animate-spin" /> : <CheckCircle className="w-4 h-4" />}
-            {saving ? 'Recording...' : 'Record Payment'}
+            {saving ? 'Recording...' : isSessionUse ? 'Record Package Session' : payType === 'package_purchase' ? 'Record Package Purchase' : 'Record Payment'}
           </button>
         </div>
       </div>
     </div>
   );
+}
+
+/** "Dec 1, 2026" for received date plus validity days; a placeholder when the inputs are incomplete. */
+function validityEndText(receivedDate: string, validityDays: string): string {
+  const days = parseInt(validityDays, 10);
+  if (!receivedDate || !Number.isInteger(days) || days < 1) return 'the expiry date';
+  const [y, m, d] = receivedDate.split('-').map(Number);
+  return fmtReceivedDate(new Date(Date.UTC(y, m - 1, d + days)).toISOString().slice(0, 10));
 }
 
 // ─── Submit Remittance Modal ──────────────────────────────────────────────────
@@ -325,7 +575,7 @@ export function SubmitRemittanceModal({
   async function handleSubmit() {
     setError(null);
     const amt = parseFloat(remittanceAmount);
-    const isSponsored = collection.payment_method === 'sponsored';
+    const isSponsored = collection.payment_method === 'sponsored' || collection.payment_method === 'package';
     if (isNaN(amt) || (isSponsored ? amt < 0 : amt <= 0)) { setError(isSponsored ? 'Amount cannot be negative.' : 'Remittance amount must be greater than zero.'); return; }
     if (amt !== collection.amount_received) {
       setError(`Remittance amount (₱${amt.toLocaleString()}) must match the collected amount (₱${collection.amount_received.toLocaleString()}).`); return;
@@ -403,7 +653,13 @@ export function SubmitRemittanceModal({
             <p className="text-xs text-slate-400">Collected at: {new Date(collection.collected_at).toLocaleString()}</p>
           </div>
 
-          {collection.payment_method === 'sponsored' ? (
+          {collection.payment_method === 'package' ? (
+            <div className="bg-teal-50 border border-teal-200 rounded-xl p-3">
+              <p className="text-xs text-teal-700 font-medium leading-relaxed">
+                <strong>Package session.</strong> No cash remittance is required. Submitting routes this session to admin review, contributing ₱0.00 to nurse remittance.
+              </p>
+            </div>
+          ) : collection.payment_method === 'sponsored' ? (
             <div className="bg-teal-50 border border-teal-200 rounded-xl p-3">
               <p className="text-xs text-teal-700 font-medium leading-relaxed">
                 <strong>Sponsored treatment.</strong> No cash remittance is required. Submitting will route this to admin review for confirmation. The service value will be tracked as Sponsored Value in financial reports, contributing ₱0.00 to nurse remittance.
@@ -502,6 +758,14 @@ const PAYMENT_METHOD_LABELS: Record<CollectionPaymentMethod, string> = {
   check: 'Check',
   wire: 'Wire / Bank Transfer',
   sponsored: 'Sponsored',
+  package: 'Package',
+};
+
+const PURPOSE_LABELS: Record<CollectionPurpose, string> = {
+  service: 'Service',
+  package_purchase: 'Package purchase',
+  package_balance: 'Package balance payment',
+  package_session: 'Package session',
 };
 
 const REMITTANCE_METHOD_LABELS: Record<RemittanceMethod, string> = {
@@ -605,6 +869,7 @@ export function PaymentRemittanceCard({
                   {/* Metadata grid */}
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-2.5 mb-4">
                     <MetaItem label="Payment Method" value={PAYMENT_METHOD_LABELS[c.payment_method] ?? c.payment_method} />
+                    {c.purpose && c.purpose !== 'service' && <MetaItem label="Package" value={PURPOSE_LABELS[c.purpose]} />}
                     <MetaItem label="Date Collected" value={collectedDate.toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' })} />
                     <MetaItem label="Collected By" value={c.collected_by_email} />
                     <MetaItem label="Reference Number" value={refNum} />

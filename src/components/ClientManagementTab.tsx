@@ -8,12 +8,15 @@ import {
   MessageSquare, CreditCard, Clock, Tag, ArrowLeft, TrendingUp, Building2,
   Activity as ActivityIcon, Syringe, Heart, FlaskConical, BadgeCheck,
   ShieldAlert, DollarSign, CalendarClock, UserCircle, FileCheck,
-  Video, ExternalLink, ClipboardCheck,
+  Video, ExternalLink, ClipboardCheck, Layers,
 } from 'lucide-react';
 import { supabase, type Client, type ClientProfile, type ClientDocument, type DocumentType } from '../lib/supabase';
 import { resolveSignatureUrl } from '../lib/signatures';
 import SignatureImage from './SignatureImage';
 import { loadUnifiedClientProfile, type UnifiedClientProfile } from '../lib/clientProfile';
+import ClientPackagesPanel from './ClientPackagesPanel';
+import { loadClientPackages, loadPackageLedger, sessionLabel } from '../lib/packages';
+import type { ClientPackageSummary } from '../lib/supabase';
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -935,7 +938,7 @@ function ConsentViewerModal({ record, onClose }: { record: ConsentRecord; onClos
 
 // ─── 360° Client Workspace ─────────────────────────────────────────────────────
 
-type WorkspaceTab = 'overview' | 'personal' | 'medical' | 'appointments' | 'feedback' | 'documents' | 'timeline';
+type WorkspaceTab = 'overview' | 'personal' | 'medical' | 'appointments' | 'packages' | 'feedback' | 'documents' | 'timeline';
 
 function ClientWorkspace({
   client, profile, unified, documents, appointments, feedbacks, branches, canManage, canViewSensitive, onClose, onEdit, onUploadDoc, onDocClick,
@@ -956,7 +959,29 @@ function ClientWorkspace({
 }) {
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('overview');
   const [viewConsent, setViewConsent] = useState<ConsentRecord | null>(null);
+  const [packages, setPackages] = useState<ClientPackageSummary[]>([]);
+  const [packagesLoading, setPackagesLoading] = useState(true);
+  // appointment id -> its package session, so appointments show "Package 2/10"
+  const [apptPackage, setApptPackage] = useState<Map<string, { label: string; confirmed: boolean }>>(new Map());
   const u = unified;
+
+  const refreshPackages = useCallback(async () => {
+    const list = await loadClientPackages(client.id);
+    setPackages(list);
+    const map = new Map<string, { label: string; confirmed: boolean }>();
+    await Promise.all(list.map(async pk => {
+      const rows = await loadPackageLedger(pk.id);
+      rows.forEach(r => {
+        if (r.purpose === 'package_session' && r.appointment_id && r.status !== 'rejected' && r.status !== 'cancelled') {
+          map.set(r.appointment_id, { label: sessionLabel(r.package_session_no, pk.total_sessions), confirmed: r.status === 'confirmed' });
+        }
+      });
+    }));
+    setApptPackage(map);
+    setPackagesLoading(false);
+  }, [client.id]);
+
+  useEffect(() => { refreshPackages(); }, [refreshPackages]);
   const branchName = profile?.preferred_branch_id ? branches.find(b => b.id === profile.preferred_branch_id)?.name : null;
 
   const appointmentCount = appointments.length;
@@ -978,6 +1003,7 @@ function ClientWorkspace({
     { key: 'personal', label: 'Personal Info', icon: User },
     { key: 'medical', label: 'Medical Profile', icon: HeartPulse },
     { key: 'appointments', label: 'Appointments', icon: Calendar, count: appointmentCount },
+    { key: 'packages', label: 'Packages', icon: Layers, count: packages.filter(p => p.state === 'active').length },
     { key: 'feedback', label: 'Feedback', icon: MessageSquare, count: feedbacks.length },
     { key: 'documents', label: 'Documents', icon: FileText, count: documents.length },
     { key: 'timeline', label: 'Workflow Timeline', icon: Clock },
@@ -1275,6 +1301,11 @@ function ClientWorkspace({
                             <CreditCard className="w-3 h-3" />
                             {payCfg.label}
                           </span>
+                          {apptPackage.get(appt.id) && (
+                            <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full border text-xs font-bold bg-violet-50 border-violet-200 text-violet-700">
+                              <Layers className="w-3 h-3" /> {apptPackage.get(appt.id)!.label}{apptPackage.get(appt.id)!.confirmed ? '' : ' (pending)'}
+                            </span>
+                          )}
                           {hasFeedback && (
                             <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full border text-xs font-bold bg-violet-50 border-violet-200 text-violet-700">
                               <MessageSquare className="w-3 h-3" /> Feedback
@@ -1406,6 +1437,10 @@ function ClientWorkspace({
               </div>
             )}
           </div>
+        )}
+
+        {activeTab === 'packages' && (
+          <ClientPackagesPanel packages={packages} loading={packagesLoading} onChanged={refreshPackages} />
         )}
 
         {activeTab === 'feedback' && (

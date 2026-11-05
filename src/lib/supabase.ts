@@ -258,7 +258,10 @@ export type CollectionStatus =
   | 'returned'
   | 'cancelled';
 
-export type CollectionPaymentMethod = 'cash' | 'check' | 'wire' | 'sponsored';
+export type CollectionPaymentMethod = 'cash' | 'check' | 'wire' | 'sponsored' | 'package';
+
+/** What a collection pays for. 'package_session' uses one session of a prepaid package (no cash). */
+export type CollectionPurpose = 'service' | 'package_purchase' | 'package_balance' | 'package_session';
 
 export type RemittanceMethod = 'cash_turnover' | 'bank_deposit' | 'bank_transfer' | 'check_turnover';
 
@@ -281,6 +284,10 @@ export interface NurseCollection {
   /** Date the money was actually received (YYYY-MM-DD). Null on legacy rows: use collected_at. */
   received_date: string | null;
   received_date_reason: string | null;
+  purpose: CollectionPurpose;
+  client_package_id: string | null;
+  /** 1-based session number within the package; only set for package_session rows. */
+  package_session_no: number | null;
   notes: string | null;
   proof_url: string | null;
   status: CollectionStatus;
@@ -319,6 +326,51 @@ export interface NurseCollectionAudit {
   payment_method: string | null;
   reference_number: string | null;
   created_at: string;
+}
+
+export type PackageState = 'active' | 'completed' | 'expired' | 'void';
+
+/** One row of client_package_summary(): a package with live session and payment counts. */
+export interface ClientPackageSummary {
+  id: string;
+  client_id: string;
+  client_name: string;
+  name: string;
+  total_sessions: number;
+  price: number;
+  validity_days: number;
+  purchased_on: string;
+  expires_on: string;
+  status: 'active' | 'void';
+  notes: string | null;
+  order_id: string | null;
+  used_sessions: number;
+  remaining_sessions: number;
+  /** Confirmed payments toward the price. */
+  paid_amount: number;
+  /** Recorded by a nurse but not yet confirmed by an administrator. */
+  pending_amount: number;
+  /** price minus confirmed payments. */
+  balance: number;
+  state: PackageState;
+  created_at: string;
+}
+
+/** One row of client_package_ledger(): a purchase, balance payment or session. */
+export interface PackageLedgerRow {
+  collection_id: string;
+  collection_number: string;
+  purpose: CollectionPurpose;
+  package_session_no: number | null;
+  received_date: string;
+  amount_received: number;
+  confirmed_amount: number | null;
+  status: CollectionStatus;
+  appointment_id: string | null;
+  service: string | null;
+  notes: string | null;
+  collected_by_email: string;
+  collected_at: string;
 }
 
 export const COLLECTION_STATUS_CFG: Record<CollectionStatus, { label: string; color: string; bg: string; dot: string }> = {
