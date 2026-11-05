@@ -9,6 +9,7 @@ import {
   COLLECTION_STATUS_CFG, type Branch,
   resolveMemberName, buildMemberLookup, type TeamMember, type MemberLookup,
 } from '../lib/supabase';
+import { manilaToday, collectionReceivedDate } from '../lib/paymentDates';
 
 interface FinancialRecordingProps {
   userEmail: string;
@@ -43,8 +44,8 @@ export default function FinancialRecording({ userEmail, userRole }: FinancialRec
 
     if (statusFilter !== 'all') q = q.eq('status', statusFilter);
     if (branchFilter !== 'all') q = q.eq('branch_id', branchFilter);
-    if (dateFrom) q = q.gte('collected_at', `${dateFrom}T00:00:00`);
-    if (dateTo) q = q.lte('collected_at', `${dateTo}T23:59:59`);
+    // The date range is applied below against the received date, which can differ
+    // from collected_at (the day the row was entered), so it cannot be filtered here.
 
     const [colRes, branchRes, memberRes] = await Promise.all([
       q,
@@ -52,7 +53,13 @@ export default function FinancialRecording({ userEmail, userRole }: FinancialRec
       supabase.from('team_members').select('user_id, email, full_name, role'),
     ]);
 
-    if (!colRes.error) setCollections((colRes.data ?? []) as CollectionRow[]);
+    if (!colRes.error) {
+      const rows = (colRes.data ?? []) as CollectionRow[];
+      setCollections(rows.filter(c => {
+        const d = collectionReceivedDate(c);
+        return (!dateFrom || d >= dateFrom) && (!dateTo || d <= dateTo);
+      }));
+    }
     if (!branchRes.error) setBranches(branchRes.data ?? []);
     setMemberLookup(buildMemberLookup((memberRes.data ?? []) as TeamMember[]));
     setLoading(false);
@@ -67,11 +74,14 @@ export default function FinancialRecording({ userEmail, userRole }: FinancialRec
   const totalPendingConf = collections
     .filter(c => c.status === 'pending_confirmation')
     .reduce((s, c) => s + c.amount_received, 0);
+  // Confirmed totals follow the day the money was received, not the day it was confirmed.
+  const todayStr = manilaToday();
+  const monthStr = todayStr.slice(0, 7);
   const totalConfirmedToday = collections
-    .filter(c => c.status === 'confirmed' && c.confirmed_at && new Date(c.confirmed_at).toDateString() === new Date().toDateString())
+    .filter(c => c.status === 'confirmed' && collectionReceivedDate(c) === todayStr)
     .reduce((s, c) => s + (c.confirmed_amount ?? c.amount_received), 0);
   const totalConfirmedMonth = collections
-    .filter(c => c.status === 'confirmed' && c.confirmed_at && new Date(c.confirmed_at).getMonth() === new Date().getMonth() && new Date(c.confirmed_at).getFullYear() === new Date().getFullYear())
+    .filter(c => c.status === 'confirmed' && collectionReceivedDate(c).slice(0, 7) === monthStr)
     .reduce((s, c) => s + (c.confirmed_amount ?? c.amount_received), 0);
   const totalOutstanding = collections
     .filter(c => c.status !== 'confirmed' && c.status !== 'cancelled' && c.status !== 'rejected')

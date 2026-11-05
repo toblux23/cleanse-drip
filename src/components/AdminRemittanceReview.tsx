@@ -10,6 +10,8 @@ import {
   resolveMemberName, buildMemberLookup, type TeamMember, type MemberLookup,
 } from '../lib/supabase';
 import { openStorageObject } from '../lib/storageUrls';
+import { manilaToday, paidAtForDate, collectionReceivedDate, fmtReceivedDate } from '../lib/paymentDates';
+import { useHasPermission } from '../lib/usePermission';
 
 interface AdminRemittanceReviewProps {
   userEmail: string;
@@ -31,6 +33,8 @@ export default function AdminRemittanceReview({ userEmail, userRole, userUserId 
   const [statusFilter, setStatusFilter] = useState<string>('pending_confirmation');
   const [branchFilter, setBranchFilter] = useState<string>('all');
   const [methodFilter, setMethodFilter] = useState<string>('all');
+  const [reviewOnly, setReviewOnly] = useState(false);
+  const [reviewIds, setReviewIds] = useState<Set<string>>(new Set());
   const [detailTarget, setDetailTarget] = useState<CollectionRow | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
@@ -42,23 +46,32 @@ export default function AdminRemittanceReview({ userEmail, userRole, userUserId 
       .select(`*, clients(full_name), appointments(scheduled_date, scheduled_time, service), branches(name)`)
       .order('collected_at', { ascending: false });
 
-    if (statusFilter !== 'all') q = q.eq('status', statusFilter);
+    // "Needs date review" shows confirmed collections whose payment landed in a different month.
+    if (!reviewOnly && statusFilter !== 'all') q = q.eq('status', statusFilter);
+    if (reviewOnly) q = q.eq('status', 'confirmed');
     if (branchFilter !== 'all') q = q.eq('branch_id', branchFilter);
     if (methodFilter !== 'all') q = q.eq('payment_method', methodFilter);
 
-    const [colRes, branchRes, memberRes] = await Promise.all([
+    const [colRes, branchRes, memberRes, reviewRes] = await Promise.all([
       q,
       supabase.from('branches').select('*').eq('is_active', true).order('name'),
       supabase.from('team_members').select('user_id, email, full_name, role'),
+      supabase.from('collection_date_review').select('collection_id'),
     ]);
 
+    const flagged = new Set<string>(((reviewRes.data ?? []) as { collection_id: string }[]).map(r => r.collection_id));
+    setReviewIds(flagged);
+
     if (colRes.error) { setError('Failed to load collections.'); setCollections([]); }
-    else setCollections((colRes.data ?? []) as CollectionRow[]);
+    else {
+      const rows = (colRes.data ?? []) as CollectionRow[];
+      setCollections(reviewOnly ? rows.filter(r => flagged.has(r.id)) : rows);
+    }
 
     if (!branchRes.error) setBranches(branchRes.data ?? []);
     setMemberLookup(buildMemberLookup((memberRes.data ?? []) as TeamMember[]));
     setLoading(false);
-  }, [statusFilter, branchFilter, methodFilter]);
+  }, [statusFilter, branchFilter, methodFilter, reviewOnly]);
 
   useEffect(() => { load(); }, [load]);
 
@@ -98,6 +111,10 @@ export default function AdminRemittanceReview({ userEmail, userRole, userUserId 
       if (!orderErr && newOrder) orderId = newOrder.id;
     }
 
+    // The payment belongs to the day the money was received, not the day it was confirmed.
+    const receivedOn = collectionReceivedDate(c);
+    const paidAt = paidAtForDate(receivedOn);
+
     // Create official payment record
     const { data: payment, error: paymentErr } = await supabase
       .from('payments')
@@ -107,7 +124,7 @@ export default function AdminRemittanceReview({ userEmail, userRole, userUserId 
         amount: confirmedAmount,
         method: isSponsored ? 'sponsored' : (c.payment_method === 'wire' ? 'bank' : c.payment_method === 'check' ? 'other' : 'cash'),
         reference: c.reference_number ?? c.check_number ?? c.remittance_reference ?? null,
-        paid_at: new Date().toISOString(),
+        paid_at: paidAt,
         recorded_by: userUserId,
         appointment_id: c.appointment_id,
       })
@@ -122,6 +139,7 @@ export default function AdminRemittanceReview({ userEmail, userRole, userUserId 
       .insert({
         type: 'income',
         amount: confirmedAmount,
+        date: receivedOn,
         category: isSponsored ? 'Sponsored Treatment' : 'Service Revenue',
         description: isSponsored ? `Sponsored treatment — ${c.collection_number}` : `Confirmed nurse collection ${c.collection_number}`,
         reference: receiptNumber || c.collection_number,
@@ -184,7 +202,7 @@ export default function AdminRemittanceReview({ userEmail, userRole, userUserId 
         payment_status: 'paid',
         payment_amount: confirmedAmount,
         payment_method: c.payment_method,
-        payment_recorded_at: new Date().toISOString(),
+        payment_recorded_at: paidAt,
       }).eq('id', c.appointment_id);
     }
 
@@ -194,6 +212,29 @@ export default function AdminRemittanceReview({ userEmail, userRole, userUserId 
     setTimeout(() => setSuccessMsg(null), 5000);
     setDetailTarget(null);
     load();
+  }
+
+  async function editReceivedDate(c: CollectionRow, date: string, reason: string): Promise<boolean> {
+    setError(null);
+    if (!date) { setError('Choose the received date.'); return false; }
+    if (date > manilaToday()) { setError('The received date cannot be in the future.'); return false; }
+    if (!reason.trim()) { setError('A reason is required to change the received date.'); return false; }
+
+    const { error: rpcErr } = await supabase.rpc('set_payment_received_date', {
+      p_collection_id: c.id, p_date: date, p_reason: reason.trim(),
+    });
+    if (rpcErr) {
+      setError(rpcErr.message.includes('Permission denied')
+        ? 'You do not have permission to edit received dates.'
+        : `Could not change the received date: ${rpcErr.message}`);
+      return false;
+    }
+
+    setDetailTarget({ ...c, received_date: date, received_date_reason: reason.trim() });
+    setSuccessMsg(`Received date for ${c.collection_number} changed to ${fmtReceivedDate(date)}.`);
+    setTimeout(() => setSuccessMsg(null), 5000);
+    load();
+    return true;
   }
 
   async function rejectCollection(c: CollectionRow, reason: string, action: 'rejected' | 'returned') {
@@ -238,6 +279,7 @@ export default function AdminRemittanceReview({ userEmail, userRole, userUserId 
         onBack={() => setDetailTarget(null)}
         onConfirm={confirmCollection}
         onReject={rejectCollection}
+        onEditReceivedDate={editReceivedDate}
         successMsg={successMsg}
         error={error}
         setError={setError}
@@ -289,6 +331,15 @@ export default function AdminRemittanceReview({ userEmail, userRole, userUserId 
           <option value="wire">Wire / Bank Transfer</option>
           <option value="sponsored">Sponsored</option>
         </select>
+        <button
+          type="button"
+          onClick={() => setReviewOnly(v => !v)}
+          className={`flex items-center gap-1.5 px-3 py-2 rounded-lg border text-sm font-medium transition-colors ${reviewOnly ? 'bg-amber-50 border-amber-300 text-amber-700' : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'}`}
+          title="Confirmed payments recorded in a different month than the money was received"
+        >
+          <AlertCircle className="w-4 h-4" /> Needs date review
+          <span className={`px-1.5 rounded-full text-[10px] font-bold ${reviewIds.size > 0 ? 'bg-amber-200 text-amber-800' : 'bg-slate-100 text-slate-500'}`}>{reviewIds.size}</span>
+        </button>
       </div>
 
       {/* Table */}
@@ -302,7 +353,7 @@ export default function AdminRemittanceReview({ userEmail, userRole, userUserId 
             <table className="w-full">
               <thead className="bg-slate-50 border-b border-slate-100">
                 <tr>
-                  {['Collection #', 'Client', 'Appointment', 'Amount', 'Method', 'Collected By', 'Date Collected', 'Status', 'Action'].map(h => (
+                  {['Collection #', 'Client', 'Appointment', 'Amount', 'Method', 'Collected By', 'Date Received', 'Status', 'Action'].map(h => (
                     <th key={h} className="px-4 py-3 text-left text-xs font-bold uppercase tracking-wider text-slate-500">{h}</th>
                   ))}
                 </tr>
@@ -319,7 +370,10 @@ export default function AdminRemittanceReview({ userEmail, userRole, userUserId 
                       <td className="px-4 py-3 text-sm font-bold text-slate-700">₱{c.amount_received.toLocaleString()}</td>
                       <td className="px-4 py-3 text-xs text-slate-500 capitalize">{c.payment_method === 'sponsored' ? <span className="inline-flex items-center px-2 py-0.5 rounded-full border text-[10px] font-bold text-teal-700 bg-teal-50 border-teal-200">Sponsored</span> : c.payment_method}</td>
                       <td className="px-4 py-3 text-xs text-slate-500">{resolveMemberName(c.collected_by_email, memberLookup)}</td>
-                      <td className="px-4 py-3 text-xs text-slate-500">{new Date(c.collected_at).toLocaleDateString()} <span className="text-slate-400">({ageHrs}h ago)</span></td>
+                      <td className="px-4 py-3 text-xs text-slate-500">
+                        {fmtReceivedDate(collectionReceivedDate(c))} <span className="text-slate-400">({ageHrs}h ago)</span>
+                        {reviewIds.has(c.id) && <span className="ml-1.5 inline-flex items-center px-1.5 py-0.5 rounded-full border text-[10px] font-bold text-amber-700 bg-amber-50 border-amber-200">Review date</span>}
+                      </td>
                       <td className="px-4 py-3"><span className={`inline-flex items-center px-2 py-0.5 rounded-full border text-[10px] font-bold ${cfg.color} ${cfg.bg}`}>{cfg.label}</span></td>
                       <td className="px-4 py-3"><button onClick={() => setDetailTarget(c)} className="flex items-center gap-1 text-xs font-bold text-teal-600 hover:text-teal-700"><Eye className="w-3.5 h-3.5" /> Review</button></td>
                     </tr>
@@ -337,7 +391,7 @@ export default function AdminRemittanceReview({ userEmail, userRole, userUserId 
 // ─── Remittance Detail ─────────────────────────────────────────────────────────
 
 function RemittanceDetail({
-  collection, memberLookup, userEmail, userRole, onBack, onConfirm, onReject, successMsg, error, setError,
+  collection, memberLookup, userEmail, userRole, onBack, onConfirm, onReject, onEditReceivedDate, successMsg, error, setError,
 }: {
   collection: CollectionRow;
   memberLookup: MemberLookup;
@@ -346,6 +400,7 @@ function RemittanceDetail({
   onBack: () => void;
   onConfirm: (c: CollectionRow, amount: number, receipt: string, notes: string) => void;
   onReject: (c: CollectionRow, reason: string, action: 'rejected' | 'returned') => void;
+  onEditReceivedDate: (c: CollectionRow, date: string, reason: string) => Promise<boolean>;
   successMsg: string | null;
   error: string | null;
   setError: (e: string | null) => void;
@@ -357,6 +412,11 @@ function RemittanceDetail({
   const [confirmNotes, setConfirmNotes] = useState('');
   const [rejectReason, setRejectReason] = useState('');
   const [showReject, setShowReject] = useState(false);
+  const canEditDate = useHasPermission('payments.edit_received_date');
+  const [showEditDate, setShowEditDate] = useState(false);
+  const [editDate, setEditDate] = useState('');
+  const [editDateReason, setEditDateReason] = useState('');
+  const [savingDate, setSavingDate] = useState(false);
 
   useEffect(() => {
     supabase
@@ -365,7 +425,10 @@ function RemittanceDetail({
       .eq('collection_id', collection.id)
       .order('created_at', { ascending: true })
       .then(({ data }) => { setAuditTrail((data ?? []) as NurseCollectionAudit[]); setLoadingAudit(false); });
-  }, [collection.id]);
+  }, [collection.id, collection.received_date]);
+
+  const receivedOn = collectionReceivedDate(collection);
+  const canEditReceivedDate = canEditDate && collection.status !== 'rejected';
 
   const cfg = COLLECTION_STATUS_CFG[collection.status] ?? COLLECTION_STATUS_CFG.collected_by_nurse;
   const canConfirm = collection.status === 'pending_confirmation';
@@ -401,9 +464,11 @@ function RemittanceDetail({
               {collection.reference_number && <DetailItem icon={FileText} label="Reference Number" value={collection.reference_number} />}
               {collection.check_number && <DetailItem icon={FileText} label="Check Number" value={collection.check_number} />}
               <DetailItem icon={User} label="Collected By" value={resolveMemberName(collection.collected_by_email, memberLookup)} />
-              <DetailItem icon={Clock} label="Collected At" value={new Date(collection.collected_at).toLocaleString()} />
+              <DetailItem icon={Calendar} label="Received On" value={fmtReceivedDate(receivedOn)} />
+              <DetailItem icon={Clock} label="Recorded In System" value={new Date(collection.collected_at).toLocaleString()} />
               {collection.branches && <DetailItem icon={Building2} label="Branch" value={collection.branches.name} />}
             </div>
+            {collection.received_date_reason && <p className="text-sm text-slate-600 mt-3 pt-3 border-t border-slate-100"><strong>Received date reason:</strong> {collection.received_date_reason}</p>}
             {collection.notes && <p className="text-sm text-slate-600 mt-3 pt-3 border-t border-slate-100"><strong>Notes:</strong> {collection.notes}</p>}
           </DetailSection>
 
@@ -470,7 +535,12 @@ function RemittanceDetail({
                       <p className="text-sm font-bold text-slate-700 capitalize">{a.action.replace(/_/g, ' ')}</p>
                       <p className="text-xs text-slate-400">{a.performed_by_email ? resolveMemberName(a.performed_by_email, memberLookup) : 'System'} · {a.role ?? '—'} · {new Date(a.created_at).toLocaleString()}</p>
                       {a.amount != null && <p className="text-xs text-slate-500">Amount: ₱{a.amount.toLocaleString()}</p>}
-                      {a.reason && <p className="text-xs text-red-600 mt-0.5">Reason: {a.reason}</p>}
+                      {a.action === 'received_date_changed' && (
+                        <p className="text-xs text-slate-500">
+                          Received date: {fmtAuditDate(a.previous_value?.received_date)} → {fmtAuditDate(a.new_value?.received_date)}
+                        </p>
+                      )}
+                      {a.reason && <p className={`text-xs mt-0.5 ${a.action === 'received_date_changed' ? 'text-slate-500' : 'text-red-600'}`}>Reason: {a.reason}</p>}
                     </div>
                   </div>
                 ))}
@@ -501,6 +571,47 @@ function RemittanceDetail({
               <button onClick={() => onConfirm(collection, parseFloat(confirmAmount), receiptNumber, confirmNotes)} className="w-full flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-bold text-white bg-emerald-600 hover:bg-emerald-700 rounded-xl transition-colors">
                 <CheckCircle className="w-4 h-4" /> Confirm Remittance
               </button>
+            </div>
+          )}
+
+          {canEditReceivedDate && !showEditDate && (
+            <button
+              onClick={() => { setEditDate(receivedOn); setEditDateReason(''); setShowEditDate(true); }}
+              className="w-full flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-bold text-slate-700 border-2 border-slate-200 hover:bg-white rounded-xl transition-colors"
+            >
+              <Calendar className="w-4 h-4" /> Edit Received Date
+            </button>
+          )}
+
+          {showEditDate && (
+            <div className="bg-white rounded-xl border border-slate-200 p-4 space-y-3">
+              <p className="text-sm font-bold text-slate-700">Edit Received Date</p>
+              {collection.status === 'confirmed' && (
+                <p className="text-xs text-slate-500">This also moves the official payment and its income entry to the new date.</p>
+              )}
+              <div>
+                <label className="text-xs font-bold text-slate-500 uppercase tracking-wide mb-1 block">Date received</label>
+                <input type="date" value={editDate} max={manilaToday()} onChange={e => setEditDate(e.target.value)} className="w-full px-3 py-2 border border-slate-200 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-teal-400" />
+              </div>
+              <div>
+                <label className="text-xs font-bold text-slate-500 uppercase tracking-wide mb-1 block">Reason <span className="text-red-500">*</span></label>
+                <input type="text" value={editDateReason} onChange={e => setEditDateReason(e.target.value)} className="w-full px-3 py-2 border border-slate-200 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-teal-400" placeholder="e.g. Received Sept 28, confirmed in October" />
+              </div>
+              <div className="flex gap-2">
+                <button
+                  disabled={savingDate || !editDate || !editDateReason.trim() || editDate === receivedOn}
+                  onClick={async () => {
+                    setSavingDate(true);
+                    const ok = await onEditReceivedDate(collection, editDate, editDateReason);
+                    setSavingDate(false);
+                    if (ok) setShowEditDate(false);
+                  }}
+                  className="flex-1 flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-bold text-white bg-teal-600 hover:bg-teal-700 rounded-lg transition-colors disabled:opacity-50"
+                >
+                  {savingDate ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <CheckCircle className="w-3.5 h-3.5" />} Save Date
+                </button>
+                <button onClick={() => setShowEditDate(false)} className="px-3 py-2 text-xs text-slate-500 hover:text-slate-700">Cancel</button>
+              </div>
             </div>
           )}
 
@@ -549,6 +660,10 @@ function RemittanceDetail({
       </div>
     </div>
   );
+}
+
+function fmtAuditDate(v: unknown): string {
+  return typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v) ? fmtReceivedDate(v) : '—';
 }
 
 function DetailSection({ title, children }: { title: string; children: React.ReactNode }) {

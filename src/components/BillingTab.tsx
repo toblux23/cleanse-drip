@@ -27,6 +27,9 @@ import {
   type OrderStatus,
   type PaymentMethod,
 } from '../lib/supabase';
+import ReceivedDateField, { validateReceivedDate } from './ReceivedDateField';
+import { manilaToday, paidAtForDate } from '../lib/paymentDates';
+import { useHasPermission } from '../lib/usePermission';
 
 // ─── Extended types ───────────────────────────────────────────────────────────
 
@@ -381,6 +384,12 @@ function RecordPaymentModal({
   const [reference, setReference] = useState('');
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [receivedDate, setReceivedDate] = useState(manilaToday());
+  const [receivedReason, setReceivedReason] = useState('');
+  const canBackdateA = useHasPermission('payments.backdate');
+  const canBackdateB = useHasPermission('payments.edit_received_date');
+  const canBackdateC = useHasPermission('payments.confirm_remittance');
+  const canBackdate = canBackdateA || canBackdateB || canBackdateC;
 
   function selectOrder(orderId: string) {
     setSelectedOrderId(orderId);
@@ -392,6 +401,8 @@ function RecordPaymentModal({
     if (!selectedOrderId) { setError('Please select an order.'); return; }
     const amt = parseFloat(amount);
     if (isNaN(amt) || amt <= 0) { setError('Enter a valid amount.'); return; }
+    const dateErr = validateReceivedDate(receivedDate, receivedReason, canBackdate);
+    if (dateErr) { setError(dateErr); return; }
 
     setSaving(true);
     setError(null);
@@ -406,11 +417,14 @@ function RecordPaymentModal({
       method,
       reference: reference.trim() || null,
       recorded_by: user?.id ?? null,
+      paid_at: paidAtForDate(receivedDate),
     });
 
     if (payErr) {
       setSaving(false);
-      setError('Failed to record payment. Please try again.');
+      setError(payErr.message.includes('paid_at') || payErr.message.includes('Permission')
+        ? 'You do not have permission to record a payment with that date.'
+        : 'Failed to record payment. Please try again.');
       return;
     }
 
@@ -524,6 +538,14 @@ function RecordPaymentModal({
                   />
                 </div>
               </div>
+
+              <ReceivedDateField
+                value={receivedDate}
+                onChange={setReceivedDate}
+                reason={receivedReason}
+                onReasonChange={setReceivedReason}
+                canBackdate={canBackdate}
+              />
 
               {/* Method */}
               <div>

@@ -7,6 +7,9 @@ import {
   supabase, type NurseCollection, type CollectionPaymentMethod,
   type RemittanceMethod, type CollectionStatus, COLLECTION_STATUS_CFG,
 } from '../lib/supabase';
+import ReceivedDateField, { validateReceivedDate } from './ReceivedDateField';
+import { manilaToday } from '../lib/paymentDates';
+import { useHasPermission } from '../lib/usePermission';
 
 // ─── Record Payment Modal ────────────────────────────────────────────────────
 
@@ -43,6 +46,9 @@ export function RecordPaymentModal({
   const [proofFile, setProofFile] = useState<File | null>(null);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [receivedDate, setReceivedDate] = useState(manilaToday());
+  const [receivedReason, setReceivedReason] = useState('');
+  const canBackdate = useHasPermission('payments.backdate');
 
   const remainingBalance = appointment.amount_due;
 
@@ -69,6 +75,8 @@ export function RecordPaymentModal({
     if (paymentMethod === 'check' && !checkNumber.trim()) { setError('Check number is required for check payments.'); return; }
     if (paymentMethod === 'wire' && !referenceNumber.trim()) { setError('Reference number is required for wire/bank transfer.'); return; }
     if (!nurseUserId) { setError('Unable to identify your account. Please sign in again.'); return; }
+    const dateErr = validateReceivedDate(receivedDate, receivedReason, canBackdate);
+    if (dateErr) { setError(dateErr); return; }
 
     setSaving(true);
 
@@ -98,6 +106,8 @@ export function RecordPaymentModal({
       collected_by: nurseUserId,
       collected_by_email: nurseEmail,
       collected_at: now,
+      received_date: receivedDate,
+      received_date_reason: receivedDate < manilaToday() ? receivedReason.trim() : null,
       notes: notes.trim() || null,
       proof_url: proofUrl,
       status: 'collected_by_nurse' as CollectionStatus,
@@ -218,6 +228,15 @@ export function RecordPaymentModal({
               className="w-full px-4 py-2.5 border border-slate-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-teal-400"
               placeholder="Payer name" />
           </div>
+
+          {/* Date the money was actually received */}
+          <ReceivedDateField
+            value={receivedDate}
+            onChange={setReceivedDate}
+            reason={receivedReason}
+            onReasonChange={setReceivedReason}
+            canBackdate={canBackdate}
+          />
 
           {/* Received by (locked) */}
           <div>

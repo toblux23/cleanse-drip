@@ -54,6 +54,9 @@ import {
 import { resolveStorageUrl } from '../lib/storageUrls';
 import { loadUnifiedClientProfileFromAppointment, type UnifiedClientProfile } from '../lib/clientProfile';
 import { ClientProfileInformationSection } from './ClientProfileSections';
+import ReceivedDateField, { validateReceivedDate } from './ReceivedDateField';
+import { manilaToday, manilaDateOf, paidAtForDate } from '../lib/paymentDates';
+import { useHasPermission } from '../lib/usePermission';
 
 // ─── Extended type with joins ─────────────────────────────────────────────────
 
@@ -1355,6 +1358,16 @@ function RecordPaymentModal({ appt, onClose, onSaved }: {
   const [error, setError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
+  // The date the payment was already recorded on, if any. Saving without touching
+  // the date keeps it; only an explicit change moves the payment to another day.
+  const initialReceivedDate = appt.payment_recorded_at ? manilaDateOf(appt.payment_recorded_at) : manilaToday();
+  const [receivedDate, setReceivedDate] = useState(initialReceivedDate);
+  const [receivedReason, setReceivedReason] = useState('');
+  const canBackdateA = useHasPermission('payments.backdate');
+  const canBackdateB = useHasPermission('payments.edit_received_date');
+  const canBackdateC = useHasPermission('payments.confirm_remittance');
+  const canBackdate = canBackdateA || canBackdateB || canBackdateC;
+
   const inputCls = 'w-full border border-slate-200 rounded-xl px-3.5 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-teal-500 focus:border-transparent text-slate-800 placeholder-slate-300 bg-white';
   const labelCls = 'block text-xs font-bold text-slate-500 uppercase tracking-wider mb-1.5';
 
@@ -1392,6 +1405,11 @@ function RecordPaymentModal({ appt, onClose, onSaved }: {
       setError('Please enter the payment amount.');
       return;
     }
+    const dateChanged = receivedDate !== initialReceivedDate;
+    if (status !== 'waived' && dateChanged) {
+      const dateErr = validateReceivedDate(receivedDate, receivedReason, canBackdate);
+      if (dateErr) { setError(dateErr); return; }
+    }
     setSaving(true);
     setError(null);
 
@@ -1410,8 +1428,11 @@ function RecordPaymentModal({ appt, onClose, onSaved }: {
       }
 
       const finAmount = status !== 'waived' ? Number(amount) : 0;
-      const paidAt = new Date().toISOString();
-      const today = paidAt.split('T')[0];
+      // Existing payments keep their original date unless it was edited; new ones use the chosen date.
+      const hadPayment = !!appt.payment_recorded_at;
+      const useChosenDate = !hadPayment || dateChanged;
+      const paidAt = useChosenDate ? paidAtForDate(receivedDate) : appt.payment_recorded_at!;
+      const financeDate = useChosenDate ? receivedDate : manilaDateOf(appt.payment_recorded_at!);
       const clientName = appt.clients?.full_name ?? 'Client';
       const svcLabel = appt.service ?? 'Service';
       const dateLabel = new Date(appt.scheduled_date).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
@@ -1447,16 +1468,18 @@ function RecordPaymentModal({ appt, onClose, onSaved }: {
           type: 'income' as const,
           amount: finAmount,
           category: serviceToFinanceCategory(appt.service),
-          description: `${clientName} · ${svcLabel} (${dateLabel})`,
-          date: today,
+          description: `${clientName} · ${svcLabel} (${dateLabel})${dateChanged && receivedReason.trim() ? ` · received ${receivedDate}: ${receivedReason.trim()}` : ''}`,
           reference: refNote,
           appointment_id: appt.id,
         };
         if (existingTx) {
-          const { error: e } = await supabase.from('finance_transactions').update(txData).eq('id', existingTx.id);
+          // Leave the transaction date alone unless the received date was edited.
+          const { error: e } = await supabase.from('finance_transactions')
+            .update(useChosenDate ? { ...txData, date: financeDate } : txData)
+            .eq('id', existingTx.id);
           if (e) throw e;
         } else {
-          const { error: e } = await supabase.from('finance_transactions').insert(txData);
+          const { error: e } = await supabase.from('finance_transactions').insert({ ...txData, date: financeDate });
           if (e) throw e;
         }
       }
@@ -1494,9 +1517,35 @@ function RecordPaymentModal({ appt, onClose, onSaved }: {
         orderId = newOrd.id;
       }
 
-      // Replace auto-generated payment row (tagged by appointment_id)
-      await supabase.from('payments').delete().eq('appointment_id', appt.id);
-      if (status !== 'waived' && finAmount > 0) {
+      // Update the payment row tagged by this appointment in place so its paid_at is
+      // preserved. Rows beyond the first are duplicates from older saves and are removed.
+      const { data: existingPays } = await supabase
+        .from('payments')
+        .select('id')
+        .eq('appointment_id', appt.id)
+        .order('paid_at', { ascending: true });
+      const keep = existingPays?.[0] ?? null;
+      const extraIds = (existingPays ?? []).slice(1).map(p => p.id);
+
+      if (status === 'waived' || finAmount <= 0) {
+        if (existingPays && existingPays.length > 0) {
+          const { error: e } = await supabase.from('payments').delete().eq('appointment_id', appt.id);
+          if (e) throw e;
+        }
+      } else if (keep) {
+        const { error: e } = await supabase.from('payments').update({
+          order_id: orderId,
+          amount: finAmount,
+          method: method as PaymentMethod,
+          reference: refNote,
+          ...(useChosenDate ? { paid_at: paidAt } : {}),
+        }).eq('id', keep.id);
+        if (e) throw e;
+        if (extraIds.length > 0) {
+          const { error: de } = await supabase.from('payments').delete().in('id', extraIds);
+          if (de) throw de;
+        }
+      } else {
         const { error: e } = await supabase.from('payments').insert({
           order_id: orderId,
           client_id: appt.client_id,
@@ -1562,6 +1611,16 @@ function RecordPaymentModal({ appt, onClose, onSaved }: {
                   />
                 </div>
               </div>
+            )}
+
+            {status !== 'waived' && (
+              <ReceivedDateField
+                value={receivedDate}
+                onChange={setReceivedDate}
+                reason={receivedReason}
+                onReasonChange={setReceivedReason}
+                canBackdate={canBackdate}
+              />
             )}
 
             <div>

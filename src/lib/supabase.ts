@@ -149,6 +149,8 @@ export const PERMISSION_KEYS = [
   'payments.confirm_remittance',
   'payments.reject_remittance',
   'payments.manage_receipts',
+  'payments.backdate',
+  'payments.edit_received_date',
   'finance.view_summary',
   'finance.view_reports',
   'catalog.view',
@@ -276,6 +278,9 @@ export interface NurseCollection {
   collected_by: string;
   collected_by_email: string;
   collected_at: string;
+  /** Date the money was actually received (YYYY-MM-DD). Null on legacy rows: use collected_at. */
+  received_date: string | null;
+  received_date_reason: string | null;
   notes: string | null;
   proof_url: string | null;
   status: CollectionStatus;
