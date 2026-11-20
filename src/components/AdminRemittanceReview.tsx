@@ -77,8 +77,10 @@ export default function AdminRemittanceReview({ userEmail, userRole, userUserId 
 
   useEffect(() => { load(); }, [load]);
 
-  async function confirmCollection(c: CollectionRow, confirmedAmount: number, receiptNumber: string, confirmationNotes: string) {
+  async function confirmCollection(c: CollectionRow, confirmedAmount: number, receiptNumber: string, confirmationNotes: string, linkClientId?: string | null) {
     setError(null);
+    // Collections recorded before an appointment or client existed carry no client; the reviewer links one.
+    const clientId = c.client_id ?? linkClientId ?? null;
     const purpose = c.purpose ?? 'service';
     const isPkgSession = purpose === 'package_session';
     const isPkgPayment = purpose === 'package_purchase' || purpose === 'package_balance';
@@ -91,6 +93,7 @@ export default function AdminRemittanceReview({ userEmail, userRole, userUserId 
     if (isPkgSession && confirmedAmount !== 0) { setError('A package session carries no payment. The confirmed amount must be 0.'); return; }
     if (isPkgPayment && confirmedAmount > c.amount_received) { setError('The confirmed amount cannot be more than the amount the nurse recorded.'); return; }
     if (!userUserId) { setError('Unable to identify your account.'); return; }
+    if (!clientId) { setError('Link this payment to a client before confirming it.'); return; }
     if ((isPkgSession || isPkgPayment) && !pkg) { setError('The package for this collection could not be found.'); return; }
     if ((isPkgSession || isPkgPayment) && pkg!.status === 'void') { setError('This package is void. Reject this collection instead of confirming it.'); return; }
     if (isPkgPayment && !pkg!.order_id) { setError('This package has no billing order. Contact support before confirming.'); return; }
@@ -122,19 +125,22 @@ export default function AdminRemittanceReview({ userEmail, userRole, userUserId 
 
         if (existingOrder) {
           orderId = existingOrder.id;
-        } else if (c.appointment_id) {
+        } else {
+          // No order yet: bill the appointment, or, for a payment recorded without one, the payment itself.
           const { data: newOrder, error: orderErr } = await supabase
             .from('orders')
             .insert({
-              client_id: c.client_id!,
+              client_id: clientId,
               appointment_id: c.appointment_id,
-              total_amount: c.amount_due,
+              description: c.appointment_id ? null : `Payment ${c.collection_number}${c.notes ? ` · ${c.notes}` : ''}`,
+              total_amount: c.appointment_id ? c.amount_due : confirmedAmount,
               status: 'paid',
               created_by: userUserId,
             })
             .select('id')
             .single();
-          if (!orderErr && newOrder) orderId = newOrder.id;
+          if (orderErr || !newOrder) { setError(`Failed to create the billing order: ${orderErr?.message ?? 'unknown error'}`); return; }
+          orderId = newOrder.id;
         }
       }
 
@@ -142,8 +148,8 @@ export default function AdminRemittanceReview({ userEmail, userRole, userUserId 
       const { data: newPayment, error: paymentErr } = await supabase
         .from('payments')
         .insert({
-          order_id: orderId ?? '00000000-0000-0000-0000-000000000000',
-          client_id: c.client_id!,
+          order_id: orderId!,
+          client_id: clientId,
           amount: confirmedAmount,
           method: isSponsored ? 'sponsored' : (c.payment_method === 'wire' ? 'bank' : c.payment_method === 'check' ? 'other' : 'cash'),
           reference: c.reference_number ?? c.check_number ?? c.remittance_reference ?? null,
@@ -154,7 +160,7 @@ export default function AdminRemittanceReview({ userEmail, userRole, userUserId 
         .select('id')
         .single();
 
-      if (paymentErr || !newPayment) { setError('Failed to create official payment record.'); return; }
+      if (paymentErr || !newPayment) { setError(`Failed to create official payment record: ${paymentErr?.message ?? 'unknown error'}`); return; }
       payment = newPayment;
 
       // Create finance transaction (income)
@@ -194,6 +200,7 @@ export default function AdminRemittanceReview({ userEmail, userRole, userUserId 
         confirmation_notes: confirmationNotes.trim() || null,
         official_payment_id: payment?.id ?? null,
         official_finance_txn_id: finErr ? null : finTxn?.id ?? null,
+        ...(c.client_id ? {} : { client_id: clientId }),
       })
       .eq('id', c.id)
       .neq('status', 'confirmed'); // idempotency guard: only update if not already confirmed
@@ -444,7 +451,7 @@ function RemittanceDetail({
   userEmail: string;
   userRole: string;
   onBack: () => void;
-  onConfirm: (c: CollectionRow, amount: number, receipt: string, notes: string) => void;
+  onConfirm: (c: CollectionRow, amount: number, receipt: string, notes: string, linkClientId?: string | null) => void;
   onReject: (c: CollectionRow, reason: string, action: 'rejected' | 'returned') => void;
   onEditReceivedDate: (c: CollectionRow, date: string, reason: string) => Promise<boolean>;
   successMsg: string | null;
@@ -463,6 +470,25 @@ function RemittanceDetail({
   const [editDate, setEditDate] = useState('');
   const [editDateReason, setEditDateReason] = useState('');
   const [savingDate, setSavingDate] = useState(false);
+  const needsClient = !collection.client_id;
+  const [clientOptions, setClientOptions] = useState<{ id: string; full_name: string; phone: string | null }[]>([]);
+  const [clientQuery, setClientQuery] = useState(collection.payer_name ?? '');
+  const [linkClientId, setLinkClientId] = useState('');
+
+  // A collection with no client cannot become a payment until one is chosen.
+  useEffect(() => {
+    if (!needsClient) return;
+    supabase.from('clients').select('id, full_name, phone').order('full_name').then(({ data }) => {
+      const list = (data ?? []) as { id: string; full_name: string; phone: string | null }[];
+      setClientOptions(list);
+      const payer = (collection.payer_name ?? '').trim().toLowerCase();
+      const exact = payer ? list.filter(c => c.full_name.trim().toLowerCase() === payer) : [];
+      if (exact.length === 1) setLinkClientId(exact[0].id);
+    });
+  }, [needsClient, collection.payer_name]);
+  const matchingClients = clientOptions
+    .filter(c => !clientQuery.trim() || c.full_name.toLowerCase().includes(clientQuery.trim().toLowerCase()))
+    .slice(0, 50);
 
   useEffect(() => {
     supabase
@@ -611,6 +637,19 @@ function RemittanceDetail({
           {canConfirm && (
             <div className="bg-white rounded-xl border border-slate-100 p-4 space-y-3">
               <p className="text-sm font-bold text-slate-700">Confirm Remittance</p>
+              {needsClient && (
+                <div className="border border-amber-200 bg-amber-50 rounded-lg p-3 space-y-2">
+                  <p className="text-xs font-bold text-amber-800">No client is linked to this payment</p>
+                  <p className="text-xs text-amber-700">Payer on the record: <strong>{collection.payer_name ?? '—'}</strong>. Choose the client this payment belongs to.</p>
+                  <input type="text" value={clientQuery} onChange={e => setClientQuery(e.target.value)} placeholder="Search clients by name"
+                    className="w-full px-3 py-2 border border-amber-200 bg-white rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-amber-400" />
+                  <select value={linkClientId} onChange={e => setLinkClientId(e.target.value)}
+                    className="w-full px-3 py-2 border border-amber-200 bg-white rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-amber-400">
+                    <option value="">Select a client…</option>
+                    {matchingClients.map(c => <option key={c.id} value={c.id}>{c.full_name}{c.phone ? ` · ${c.phone}` : ''}</option>)}
+                  </select>
+                </div>
+              )}
               <div>
                 <label className="text-xs font-bold text-slate-500 uppercase tracking-wide mb-1 block">Confirmed Amount (₱)</label>
                 <input type="number" step="0.01" value={confirmAmount} onChange={e => setConfirmAmount(e.target.value)} className="w-full px-3 py-2 border border-slate-200 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-teal-400" />
@@ -623,7 +662,7 @@ function RemittanceDetail({
                 <label className="text-xs font-bold text-slate-500 uppercase tracking-wide mb-1 block">Finance Notes (optional)</label>
                 <textarea value={confirmNotes} onChange={e => setConfirmNotes(e.target.value)} rows={2} className="w-full px-3 py-2 border border-slate-200 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-teal-400 resize-none" />
               </div>
-              <button onClick={() => onConfirm(collection, parseFloat(confirmAmount), receiptNumber, confirmNotes)} className="w-full flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-bold text-white bg-emerald-600 hover:bg-emerald-700 rounded-xl transition-colors">
+              <button onClick={() => onConfirm(collection, parseFloat(confirmAmount), receiptNumber, confirmNotes, linkClientId || null)} disabled={needsClient && !linkClientId} className="w-full flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-bold text-white bg-emerald-600 hover:bg-emerald-700 rounded-xl transition-colors disabled:opacity-50">
                 <CheckCircle className="w-4 h-4" /> Confirm Remittance
               </button>
             </div>
