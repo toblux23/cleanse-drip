@@ -199,13 +199,33 @@ Deno.serve(async (req: Request) => {
 
       const { data, error } = await admin
         .from("appointments")
-        .select("id, service, scheduled_date, scheduled_time, location, status")
+        .select("id, service, scheduled_date, scheduled_time, location, status, booking_id")
         .eq("client_id", clientId)
         .order("scheduled_date", { ascending: false });
 
       if (error) throw error;
+
+      // Booking requests staff have not turned into an appointment yet. Without
+      // these, a session booked a minute ago would be missing from the history.
+      // A request that already has an appointment is left out so it is not
+      // listed twice.
+      const { data: requestRows, error: requestErr } = await admin
+        .from("client_bookings")
+        .select("id, preferred_date, preferred_time, services_requested, status, created_at")
+        .eq("client_id", clientId)
+        .order("preferred_date", { ascending: false });
+      if (requestErr) throw requestErr;
+
+      const scheduledBookingIds = new Set(
+        (data ?? []).map((a: { booking_id: string | null }) => a.booking_id).filter(Boolean),
+      );
+      const requests = (requestRows ?? []).filter((r: { id: string }) => !scheduledBookingIds.has(r.id));
+
       statusForLog = 200;
-      return json({ bookings: data ?? [] });
+      return json({
+        bookings: (data ?? []).map(({ booking_id: _omit, ...rest }: Record<string, unknown>) => rest),
+        requests,
+      });
     }
 
     // ── Route: GET /appointments/{appointmentId} ───────────────────────────
