@@ -43,21 +43,23 @@ export async function fetchActiveTimeSlots(): Promise<TimeSlot[]> {
   }));
 }
 
+/**
+ * Times already taken on a date. Uses the get_availability() RPC rather than reading
+ * client_bookings/appointments directly: the public booking form runs signed out, and
+ * row-level security hides those tables from anonymous visitors, which made every
+ * slot look free. The RPC sees all bookings and returns only each slot's status.
+ */
 export async function fetchBookedSlots(date: string): Promise<Set<string>> {
   if (!date) return new Set();
-  const [bookingsRes, apptsRes] = await Promise.all([
-    supabase.from('client_bookings')
-      .select('preferred_time')
-      .eq('preferred_date', date)
-      .in('status', ['NEW', 'CONFIRMED']),
-    supabase.from('appointments')
-      .select('scheduled_time')
-      .eq('scheduled_date', date)
-      .neq('status', 'cancelled'),
-  ]);
+  const { data, error } = await supabase.rpc('get_availability', { p_start: date, p_end: date });
+  if (error || !data) return new Set();
   const slots = new Set<string>();
-  (bookingsRes.data ?? []).forEach(b => { if (b.preferred_time) slots.add(b.preferred_time); });
-  (apptsRes.data ?? []).forEach(a => { if (a.scheduled_time) slots.add(a.scheduled_time); });
+  (data as { slot_time: string; status: string }[]).forEach(row => {
+    if (row.status === 'booked') {
+      slots.add(row.slot_time);                 // "16:00:00", same shape as booking_time_slots values
+      slots.add(row.slot_time.slice(0, 5));     // "16:00", in case a caller uses the short form
+    }
+  });
   return slots;
 }
 
